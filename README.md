@@ -1,5 +1,7 @@
 # Herdr Flow
 
+[![CI](https://github.com/gsaraivaproj/herdr-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/gsaraivaproj/herdr-flow/actions/workflows/ci.yml)
+
 One Claude Code session per ticket, from analysis to merge, coordinated by a deterministic watcher and one
 orchestrator session, on top of the [Herdr](https://herdr.dev/) terminal.
 

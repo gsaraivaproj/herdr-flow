@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    # macOS on purpose: Herdr Flow runs on macOS with the system bash 3.2 and BSD tools.
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          /bin/bash --version | head -1
+          jq --version
+          git --version
+      - name: Tests (hermetic, stubbed gh / Jira / Herdr)
+        run: /bin/bash tests/run-all.sh
