@@ -1,0 +1,223 @@
+#!/bin/bash
+# hf — start or resume a ticket's Claude session (Herdr Flow).
+#   hf a|-a <KEY|N> [--tab|--bg] [--agent NAME]       start it in the analysis phase, inside a new worktree
+#   hf r|-r <KEY|N> [--tab|--bg] [--task "<msg>"]     resume it from its STATUS (--task: first message)
+#   hf o | hf board | hf done <KEY|N>                 orchestrator tab / print BOARD / finished-ticket cleanup
+#   hf drop <KEY|N> ["<reason>"]                       remove a ticket that will not be finished here
+# N is a bare ticket number: HF_DEFAULT_PREFIX is added (42 -> DEMO-42).
+# Default: Claude runs in this terminal. --tab: a new Herdr tab. --bg: hidden sub-agent under hc.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 1
+JIRA_BIN="${HF_JIRA_BIN:-$HF_HOME/bin/hf-jira-ro}"
+HERDR_BIN="${HF_HERDR_BIN:-herdr-app}"
+AGENTS_DIR="${HF_AGENTS_DIR:-$HOME/.claude/agents}"
+ROLES_DIR="${HF_ROLES_DIR:-$HF_HOME/roles}"
+# The launcher words: HF_CLAUDE_BIN (tests) or HF_CLAUDE_CMD from config.sh (an array body, e.g. a shell
+# function that wraps `claude`).
+if [ -n "${HF_CLAUDE_BIN:-}" ]; then CLAUDE=("$HF_CLAUDE_BIN")
+else eval "CLAUDE=(${HF_CLAUDE_CMD:-claude})"; fi
+
+die() { echo "hf: $*" >&2; exit 1; }
+usage() { die "usage: hf a|r <KEY|N> [--tab|--bg] [--agent NAME] [--task MSG] | hf o | hf board | hf done <KEY|N> | hf drop <KEY|N> [REASON]"; }
+
+# hf drop <KEY> ["<reason>"]: a ticket that ends here unfinished (see bin/hf-drop).
+if [ "${1:-}" = drop ]; then shift; b="$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")"; exec "$b/hf-drop" "$@"; fi
+mode=""; key=""; place=here; agent=""; forced=0; task=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    a|-a) mode=a ;;
+    r|-r) mode=r ;;
+    o|-o|board|done) mode="$1" ;;
+    --tab) place=tab ;;
+    --bg) place=bg ;;
+    --agent) [ $# -ge 2 ] || usage; agent="$2"; forced=1; shift ;;
+    --task) [ $# -ge 2 ] || usage; task="$2"; shift ;;
+    -*) usage ;;
+    *) [ -z "$key" ] || usage; key="$1" ;;
+  esac
+  shift
+done
+case "$mode" in
+  o|-o) b="$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")"; [ -x "$b/hf-orch" ] && exec "$b/hf-orch"; echo "hf o: not yet"; exit 0 ;;
+  board) b="$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")"; [ -x "$b/hf-board" ] && exec "$b/hf-board" --print; echo "hf board: not yet"; exit 0 ;;
+esac
+[ -n "$mode" ] && [ -n "$key" ] || usage
+# A bare number gets the default prefix.
+case "$key" in *[!0-9]*) ;; *) key="${HF_DEFAULT_PREFIX:-}$key" ;; esac
+# A Jira link works too: …/browse/KEY or …?selectedIssue=KEY.
+case "$key" in *selectedIssue=*) key="${key##*selectedIssue=}";; */browse/*) key="${key##*/browse/}";; esac; key="${key%%[?#&/]*}"
+key=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+printf '%s\n' "$key" | grep -qxE "${HF_TICKET_RE:-}" || die "not a ticket key here: $key"
+if [ "$mode" = done ]; then b="$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")"; [ -x "$b/hf-done" ] && exec "$b/hf-done" "$key"; echo "hf done $key: not yet"; exit 0; fi
+[ -n "$task" ] && [ "$mode" != r ] && die "--task only applies to hf r"
+[ "$forced" = 0 ] || [ -f "$AGENTS_DIR/$agent.md" ] || die "unknown agent: $agent (no $AGENTS_DIR/$agent.md)"
+main="${HF_MAIN:-}"
+[ -n "$main" ] || die "HF_MAIN is missing in config.sh"
+num="${key##*-}"                                     # the session name: 42
+hcname=$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')   # hc names are lowercase: demo-42
+
+# live_copy -> address of another live local terminal already running Claude for $key.
+# hc ls has no labels, so each terminal is read with hc get.
+live_copy() {
+  local t
+  for t in $("$HC_BIN" ls --json 2>/dev/null | jq -r '.terminals[].address' 2>/dev/null); do
+    case "$t" in */*) continue ;; esac
+    [ "$t" = "${HC_TERMINAL_ID:-}" ] && continue
+    if "$HC_BIN" get "$t" --json 2>/dev/null |
+      jq -e --arg k "$key" --arg l "$hcname" --arg n "$num" --arg sid "${sid:-}" \
+        '((.name // "" | ascii_downcase) == $l or .name == $n or .labels.ticket == $k or ($sid != "" and ((([.argv[]?, .foreground.argv[]?] | map(tostring) | index($sid)) != null)))) and .status.app == "claude-code"' > /dev/null 2>&1; then
+      echo "$t"; return 0
+    fi
+  done
+  return 1
+}
+
+# find_agent KEY -> "agent<TAB>chain"; returns 1 when nothing matches, 2 when Jira fails.
+# Without HF_AGENTS there is nothing to look up: no Jira call.
+find_agent() {
+  local k="$1" chain="$1" i pair out
+  [ -n "${HF_AGENTS:-}" ] || { printf '\t%s\n' "$chain"; return 3; }
+  for i in 1 2 3 4 5; do
+    for pair in ${HF_AGENTS:-}; do
+      if [ "${pair%%=*}" = "$k" ]; then printf '%s\t%s\n' "${pair#*=}" "$chain"; return 0; fi
+    done
+    out=$("$JIRA_BIN" "/rest/api/3/issue/$k?fields=parent" 2>/dev/null) || { printf '\t%s\n' "$chain"; return 2; }
+    k=$(printf '%s' "$out" | jq -r '.fields.parent.key // empty' 2>/dev/null)
+    [ -n "$k" ] || { printf '\t%s\n' "$chain"; return 1; }
+    chain="$chain → $k"
+  done
+  printf '\t%s\n' "$chain"
+  return 1
+}
+
+rename_tab() {
+  local tab
+  tab=$("$HERDR_BIN" ls 2>/dev/null | jq -r --arg t "$HC_TERMINAL_ID" \
+    '.spaces[].tabs[] | select(any(.terminals[]; .terminal == $t)) | .id' 2>/dev/null | head -1)
+  [ -n "$tab" ] && "$HERDR_BIN" do tab.rename --id "$tab" --name "$key" > /dev/null 2>&1
+  return 0
+}
+
+# ensure_worktree -> prints the ticket's worktree path (created or reused). Plain git, no hooks:
+# the branch is named exactly KEY. An existing branch KEY (local or remote) is reused.
+ensure_worktree() {
+  local wt="$HF_WORKTREE_ROOT/$key" cur
+  [ -n "${HF_WORKTREE_ROOT:-}" ] || die "HF_WORKTREE_ROOT is missing in config.sh"
+  [ -n "${HF_BASE:-}" ] || die "HF_BASE is missing in config.sh"
+  git -C "$main" fetch -q origin >&2 || die "git fetch origin failed in $main"
+  # already checked out somewhere (any path)? reuse it
+  cur=$(git -C "$main" worktree list --porcelain | awk -v b="refs/heads/$key" '
+    /^worktree /{p=substr($0,10)} $0=="branch " b {print p; exit}')
+  if [ -n "$cur" ]; then echo "hf: reusing worktree $cur" >&2; printf '%s\n' "$cur"; return 0; fi
+  if [ -d "$wt" ]; then echo "hf: reusing worktree $wt" >&2; printf '%s\n' "$wt"; return 0; fi
+  mkdir -p "$HF_WORKTREE_ROOT" || die "cannot create $HF_WORKTREE_ROOT"
+  if git -C "$main" show-ref --verify --quiet "refs/heads/$key"; then
+    git -C "$main" worktree add -q "$wt" "$key" >&2 || die "git worktree add failed"
+  elif git -C "$main" show-ref --verify --quiet "refs/remotes/origin/$key"; then
+    git -C "$main" worktree add -q --track -b "$key" "$wt" "origin/$key" >&2 || die "git worktree add failed"
+  else
+    git -C "$main" worktree add -q -b "$key" "$wt" "$HF_BASE" >&2 || die "git worktree add failed (base $HF_BASE)"
+  fi
+  printf '%s\n' "$wt"
+}
+
+if [ "$mode" = a ]; then
+  # 1. refuse when a STATUS exists or a live copy runs
+  f=$(hf_status_for_key "$key" "$main") && die "$key already has a STATUS ($f); resume it with: hf r $key"
+  t=$(live_copy) && die "$key is already running in $t; attach with: hc attach $t"
+  # 2. the agent
+  if [ "$forced" = 0 ]; then
+    res=$(find_agent "$key"); rc=$?
+    agent="${res%%$'\t'*}"; chain="${res#*$'\t'}"
+    case $rc in
+      0) echo "hf: $chain → agent $agent" >&2 ;;
+      1) echo "hf: no agent for $chain; running without one (rerun with --agent NAME to pick one)" >&2 ;;
+      2) echo "hf: Jira lookup failed at $chain; running without an agent (rerun with --agent NAME)" >&2 ;;
+    esac
+  fi
+  # 3. the worktree
+  dir=$(ensure_worktree) || exit 1
+  branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null)
+  # 4. the STATUS, created from the worktree
+  sid=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  ( cd "$dir" && "$HF_HOME/bin/hf-status" create "$key" --session "$sid" --name "$num" --agent "$agent" \
+      --launch-dir "$dir" --worktree "$dir" --branch "${branch:-$key}" > /dev/null ) || die "could not create the STATUS"
+  # 5. the launch
+  if [ -f "$ROLES_DIR/analysis.md" ]; then role=$(cat "$ROLES_DIR/analysis.md")
+  else
+    role="You are this ticket's session, starting in the analysis phase. Run /analyze-ticket on the ticket and stop at STOP 1."
+    echo "hf: $ROLES_DIR/analysis.md is missing; using a one-line placeholder" >&2
+  fi
+  prompt="$role
+
+Ticket: $key. Agent: ${agent:-none}. Project: $(basename "$main").
+
+$(hf_lang_line)"
+  set -- "${CLAUDE[@]}"
+  [ -n "$agent" ] && set -- "$@" --agent "$agent"
+  set -- "$@" --name "$num" --session-id "$sid" "$prompt"
+else
+  f=$(hf_status_for_key "$key" "$main") || die "no STATUS for $key; start it with: hf a $key"
+  sid=$(hf_field "$f" session)
+  [ -n "$sid" ] || die "$f has no session"
+  t=$(live_copy) && die "$key is already running in $t; attach with: hc attach $t"
+  agent=$(hf_field "$f" agent)
+  name=$(hf_field "$f" name)
+  dir=$(hf_field "$f" launch_dir)
+  dir="${dir/#\~/$HOME}"
+  if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+    # No usable launch_dir: the first `worktree` entry that exists on disk. Never the cwd or the main checkout: a Claude
+    # started there is not this ticket's, and the session's transcript is found by its folder.
+    was="$dir"; dir=""
+    # 1. Where the session was started: `claude --resume` finds a session only from the folder it was started in,
+    #    which is the first `cwd` recorded in its transcript (~/.claude/projects/<folder>/<session>.jsonl).
+    tr=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1)
+    if [ -n "$tr" ]; then
+      d=$(grep -o -m1 '"cwd":"[^"]*"' "$tr" | sed 's/^"cwd":"//; s/"$//')
+      [ -n "$d" ] && [ -d "$d" ] && dir="$d"
+    fi
+    # 2. Else the first `worktree` entry that exists on disk.
+    [ -n "$dir" ] || while IFS= read -r w; do
+      w="${w%% *}"; w="${w/#\~/$HOME}"
+      if [ -n "$w" ] && [ "$w" != null ] && [ -d "$w" ]; then dir="$w"; break; fi
+    done <<<"$(printf '%s' "$(hf_field "$f" worktree)" | awk -v RS='; ' 'NF { print }')"
+    [ -n "$dir" ] || die "cannot resume $key: ${was:+launch_dir $was is not a folder and }no launch_dir, no transcript of session $sid and no existing worktree in $f; fix the STATUS (hf-status set $key launch_dir=<folder>) and retry"
+    # remember it, so the next resume and the watcher see the same folder
+    "$HF_HOME/bin/hf-status" set "$key" launch_dir="$dir" >/dev/null 2>&1 || true
+    echo "hf: no usable launch_dir in $f; using its worktree $dir" >&2
+  fi
+  set -- "${CLAUDE[@]}"
+  [ -n "$agent" ] && set -- "$@" --agent "$agent"
+  [ -n "$name" ] && set -- "$@" --name "$name"
+  set -- "$@" --resume "$sid"
+  [ -n "$task" ] && set -- "$@" "$task"
+fi
+
+case "$place" in
+  here)
+    if [ -n "${HC_TERMINAL_ID:-}" ]; then
+      rename_tab
+      cd "$dir" && exec "$@"   # exec: the terminal's foreground argv then carries --resume <session>, which identifies it
+    else
+      "$HC_BIN" run --bg --no-notify --name "$hcname" --cwd "$dir" -- "$@" > /dev/null || die "hc run failed"
+      exec "$HC_BIN" attach "$hcname"
+    fi
+    ;;
+  tab)
+    argv=$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')
+    if ! err=$("$HERDR_BIN" do tab.new --name "$key" --folder "$dir" --argv "$argv" 2>&1 >/dev/null); then
+      { date '+%F %T'; echo "PATH=$PATH HOME=${HOME:-} PWD=$PWD herdr=$(command -v "$HERDR_BIN")"; echo "$err"; } >> "$HF_HOME/state/hf-tab.err" 2>/dev/null
+      die "herdr-app tab.new failed: $(printf '%s' "$err" | tr '\n' ' ' | cut -c1-160)"
+    fi
+    ;;
+  bg)
+    # HF_RUN_LABELS="k=v k=v": extra hc labels. herdr.space/herdr.tab put the terminal back in a Herdr tab
+    # (hf-compact-session passes the closed terminal's own, so a compacted session reopens where it was).
+    lab=(); for l in ${HF_RUN_LABELS:-}; do lab+=(--label "$l"); done
+    case " ${HF_RUN_LABELS:-} " in *" herdr.tab="*) lab+=(--keep) ;; esac
+    # --outlive-parent: a ticket session never ends with whoever started it (the orchestrator, hf-compact-session's
+    # runner): hc ends children with their parent by default.
+    "$HC_BIN" run --bg --outlive-parent --name "$hcname" --cwd "$dir" ${lab[@]+"${lab[@]}"} -- "$@"
+    ;;
+esac

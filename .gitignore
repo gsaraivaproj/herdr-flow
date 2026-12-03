@@ -1,0 +1,5 @@
+config.sh
+state/
+backup/
+BOARD.md
+.DS_Store

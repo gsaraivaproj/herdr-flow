@@ -1,0 +1,96 @@
+#!/bin/bash
+# hf-task — give a ticket session a task (Herdr Flow).
+#   hf-task [--reason TEXT] <KEY|N> "<message>"
+#       live terminal, idle      -> typed into it with `hc send` (natural-language text; a message that starts with "/"
+#                                   is a slash command: the session is closed first and resumed with it as an argument)
+#       live terminal, working   -> queued in state/pending/<KEY> (one JSON string per line) for its next idle
+#       no live terminal         -> `hf r <KEY> --bg --task "<message>"`
+#       every case adds a Log line through `hf-status log`.
+#   hf-task --flush <KEY|N>       deliver the first queued message when the session is idle or closed (the rest wait)
+# Slash commands never go through `hc send` (it wraps text in <hc> tags): they travel as `claude --resume <id> "<cmd>"`.
+# Exit: 0 delivered or queued, 1 usage/unknown ticket, 2 could not deliver.
+# Injection for tests: HC_BIN HF_HF_BIN HF_STATUS_BIN HF_DRY_RUN=1 HF_CLOSE_TIMEOUT HF_POLL.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 1
+. "$HF_HOME/lib/hfterm.sh" || exit 1
+command -v jq >/dev/null 2>&1 || { echo "hf-task: jq is required" >&2; exit 2; }
+HFBIN="${HF_HF_BIN:-$HF_HOME/bin/hf}"
+STATBIN="${HF_STATUS_BIN:-$HF_HOME/bin/hf-status}"
+PEND="$HF_HOME/state/pending"
+die() { echo "hf-task: $*" >&2; exit 1; }
+
+reason=""; flush=0; key=""; msg=""; have_msg=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --reason) [ $# -ge 2 ] || die "--reason needs a text"; reason="$2"; shift ;;
+    --flush) flush=1 ;;
+    -*) die "usage: hf-task [--reason TEXT] <KEY|N> \"<message>\" | hf-task --flush <KEY|N>" ;;
+    *) if [ -z "$key" ]; then key="$1"; elif [ "$have_msg" = 0 ]; then msg="$1"; have_msg=1; else die "too many arguments"; fi ;;
+  esac
+  shift
+done
+[ -n "$key" ] || die "usage: hf-task [--reason TEXT] <KEY|N> \"<message>\" | hf-task --flush <KEY|N>"
+case "$key" in *[!0-9]*) ;; *) key="${HF_DEFAULT_PREFIX:-}$key" ;; esac
+key=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+printf '%s\n' "$key" | grep -qxE "${HF_TICKET_RE:-}" || die "not a ticket key here: $key"
+[ "$flush" = 1 ] || [ "$have_msg" = 1 ] || die "missing message"
+f=$(hf_status_for_key "$key" "${HF_MAIN:-}") || die "no STATUS for $key"
+dir=$(hf_field "$f" launch_dir); dir="${dir/#\~/$HOME}"
+
+logline() { # TEXT
+  if [ "${HF_DRY_RUN:-0}" = 1 ]; then printf 'DRY: hf-status log %s "%s"\n' "$key" "$1"; else "$STATBIN" log "$key" "$1" >/dev/null 2>&1; fi
+}
+short() { printf '%s' "${reason:-$1}" | tr '\n' ' ' | cut -c1-80; }
+queue_add() { # MESSAGE
+  mkdir -p "$PEND" && jq -n --arg m "$1" '$m' >> "$PEND/$key"
+}
+resume() { # MESSAGE -> hf r --bg --task
+  hft_run "$HFBIN" r "$key" --bg --task "$1" || { echo "hf-task: hf r failed for $key" >&2; return 1; }
+}
+
+deliver() { # MESSAGE -> prints what happened; returns 0, or 2 on failure
+  local m="$1" term addr st
+  term=$(hft_live_term "$key" "$(hf_field "$f" session)"); hft_split "$term"; addr="$HFT_ADDR"; st="$HFT_STATE"
+  # Delivery looks at the turn, not at background tasks (HFT_BG): a session whose turn is idle takes the message
+  # even with shells or watches running. A dialog on screen still queues it.
+  if [ -z "$term" ]; then
+    resume "$m" || return 2
+    logline "resumed by the orchestrator: $(short "$m")"
+    echo "resumed in background: $key"
+    return 0
+  fi
+  if hft_busy "$st"; then
+    queue_add "$m"
+    logline "task queued by the orchestrator (session $st): $(short "$m")"
+    echo "queued (session $st): $key"
+    return 0
+  fi
+  case "$m" in
+    /*)
+      hft_close "$addr" || { echo "hf-task: could not close $addr to run the slash command" >&2; return 2; }
+      resume "$m" || return 2
+      logline "resumed by the orchestrator: $(short "$m")"
+      echo "closed $addr and resumed with the slash command: $key"
+      ;;
+    *)
+      hft_run "$HC_BIN" send "$addr" "$m" || { echo "hf-task: hc send to $addr failed" >&2; return 2; }
+      logline "task sent by the orchestrator: $(short "$m")"
+      echo "sent to $addr: $key"
+      ;;
+  esac
+}
+
+if [ "$flush" = 1 ]; then
+  [ -s "$PEND/$key" ] || { echo "nothing pending for $key"; exit 0; }
+  term=$(hft_live_term "$key" "$(hf_field "$f" session)")
+  hft_split "$term"
+  if [ -n "$term" ] && hft_busy "$HFT_STATE"; then echo "still busy ($(grep -c . "$PEND/$key") pending): $key"; exit 0; fi
+  first=$(head -1 "$PEND/$key" | jq -r .)
+  deliver "$first" || exit 2
+  tail -n +2 "$PEND/$key" > "$PEND/$key.tmp.$$" && mv "$PEND/$key.tmp.$$" "$PEND/$key"
+  [ -s "$PEND/$key" ] || rm -f "$PEND/$key"
+  exit 0
+fi
+deliver "$msg" || exit 2
+exit 0

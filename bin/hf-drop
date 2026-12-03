@@ -1,0 +1,33 @@
+#!/bin/bash
+# hf-drop — remove a ticket that will not be finished here (taken by someone else, a test, cancelled).
+#   hf-drop <KEY> ["<reason>"]      (also: hf drop <KEY> ["<reason>"])
+# Logs the reason in the ticket's STATUS, runs `hf done` (same safety checks: nothing uncommitted/unpushed, PRs merged or none, no stacked
+# ticket; exit 2 and nothing deleted when one fails), then drops the ticket's "Waiting for you"
+# entries and adds a BOARD notice. Prints one line. HF_DRY_RUN=1 passes through to hf done.
+# Stubs: HF_BIN_DIR (where hf-status, hf-done, hf-wait, hf-board live).
+set -u
+# Launched by a herdr-app mod or launchd, a tool gets a minimal PATH: make the usual bin dirs visible.
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH ;; esac
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+[ -f "$HF_HOME/config.sh" ] && . "$HF_HOME/config.sh"
+B="${HF_BIN_DIR:-$HF_HOME/bin}"
+die() { echo "hf-drop: $*" >&2; exit "${2:-1}"; }
+[ $# -ge 1 ] || die "usage: hf-drop <KEY> [\"<reason>\"]"
+# A Jira link works too: …/browse/KEY or …?selectedIssue=KEY.
+k="$1"; case "$k" in *selectedIssue=*) k="${k##*selectedIssue=}";; */browse/*) k="${k##*/browse/}";; esac; k="${k%%[?#&/]*}"
+key=$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]'); reason="${2:-dropped by the user}"
+case "$key" in *[!0-9]*) ;; *) key="${HF_DEFAULT_PREFIX:-}$key" ;; esac
+
+on() { "$B/$1" "${@:2}"; }
+
+on hf-status get "$key" ticket >/dev/null 2>&1 || die "$key: no STATUS"
+[ -n "${HF_DRY_RUN:-}" ] || on hf-status log "$key" "dropped: $reason" >/dev/null 2>&1
+out=$(on hf-done "$key" 2>&1); rc=$?
+if [ $rc -ne 0 ]; then
+  echo "$key not dropped: $(printf '%s' "$out" | tail -1)"; exit 2
+fi
+if [ -z "${HF_DRY_RUN:-}" ]; then
+  "$B/hf-wait" remove "$key" >/dev/null 2>&1
+  "$B/hf-board" notice "$key removed ($reason)" >/dev/null 2>&1
+fi
+echo "$key dropped: $reason — $(printf '%s' "$out" | tail -1)"

@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""hf-jira-ro <api path> — read-only Jira Cloud REST GET (Herdr Flow).
+
+Only GET, only /rest/api/3/issue/<KEY>[/comment][?…] and /rest/api/3/search/jql?…, so a session or the
+orchestrator can be allowed exactly this command. Prints the JSON. The credentials never appear in the
+command line: they come from a JSON file (HF_JIRA_CONFIG, default ~/.config/herdr-flow/jira.json, which must
+not be readable by others):
+
+    {"url": "https://your-site.atlassian.net", "email": "you@example.com", "token": "<API token>"}
+
+Redirects are refused (the credentials are never forwarded) and an HTTP error prints only its status code,
+never the response body.
+"""
+import base64
+import json
+import os
+import re
+import stat
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ALLOWED = re.compile(r'/rest/api/3/(issue/[A-Za-z][A-Za-z0-9]*-\d+(/comment)?|search/jql)(\?[A-Za-z0-9_.,=&%:+~()\[\]-]*)?')
+USAGE = 'usage: hf-jira-ro /rest/api/3/issue/<KEY>[?fields=...] | /rest/api/3/search/jql?jql=...  (read-only)\n'
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def load_config():
+    path = Path(os.environ.get('HF_JIRA_CONFIG') or Path.home() / '.config' / 'herdr-flow' / 'jira.json')
+    if not path.is_file():
+        raise SystemExit('hf-jira-ro: no config at %s (see the header of this script)\n' % path)
+    if path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise SystemExit('hf-jira-ro: %s is readable by others; run: chmod 600 %s\n' % (path, path))
+    cfg = json.loads(path.read_text(encoding='utf-8'))
+    url = urllib.parse.urlparse(str(cfg.get('url', '')))
+    if url.scheme != 'https' or not url.hostname:
+        raise SystemExit('hf-jira-ro: "url" must be https://<site>\n')
+    if not cfg.get('email') or not cfg.get('token'):
+        raise SystemExit('hf-jira-ro: "email" and "token" are required\n')
+    return url.hostname, cfg['email'], cfg['token']
+
+
+def main(argv):
+    if len(argv) != 2 or not ALLOWED.fullmatch(argv[1]):
+        sys.stderr.write(USAGE)
+        return 2
+    try:
+        host, email, token = load_config()
+    except SystemExit as error:
+        sys.stderr.write(str(error))
+        return 1
+    except (OSError, ValueError):
+        sys.stderr.write('hf-jira-ro: could not read the config\n')
+        return 1
+    auth = base64.b64encode(('%s:%s' % (email, token)).encode()).decode()
+    request = urllib.request.Request('https://%s%s' % (host, argv[1]), method='GET',
+                                     headers={'Authorization': 'Basic ' + auth, 'Accept': 'application/json'})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as response:
+            sys.stdout.write(response.read().decode('utf-8', 'replace'))
+    except urllib.error.HTTPError as error:
+        sys.stderr.write('hf-jira-ro: HTTP %d\n' % error.code)
+        return 1
+    except OSError:
+        sys.stderr.write('hf-jira-ro: Jira did not answer\n')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

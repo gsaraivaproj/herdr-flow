@@ -1,0 +1,80 @@
+#!/bin/bash
+# hf-wait — the "Waiting for you" list (Herdr Flow). The orchestrator writes every question it asks the user here;
+# hf-board shows them first, with the time each has waited. State: $HF_HOME/state/waiting.json
+#   hf-wait add [--kind orchestrator|ticket] <KEY> "<question>"
+#                                       append an entry (time = now). Only the orchestrator's OWN questions go here
+#                                       (--kind orchestrator, the default). A ticket's blockers are NOT added any more:
+#                                       hf-board shows every STATUS with state=blocked live. `--kind ticket` is accepted
+#                                       for old callers and stored, but the board treats it like any entry.
+#   hf-wait remove <KEY> [index]        drop all of KEY's entries, or only its index-th (1-based, as `list` numbers them per key)
+#   hf-wait list [--json]               KEY<TAB>#<TAB>waited<TAB>question per line (--json: the array)
+# Injection for tests: HF_HOME HF_NOW_EPOCH.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+[ -f "${HF_CONFIG:-$HF_HOME/config.sh}" ] && . "${HF_CONFIG:-$HF_HOME/config.sh}"
+command -v jq >/dev/null 2>&1 || { echo "hf-wait: jq is required" >&2; exit 2; }
+S="$HF_HOME/state"; F="$S/waiting.json"; LDIR="$S/waiting.lock"
+NOW="${HF_NOW_EPOCH:-$(date +%s)}"
+die() { echo "hf-wait: $*" >&2; exit 2; }
+mkdir -p "$S"
+
+acquire() {
+  local i=0
+  while ! mkdir "$LDIR" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -gt 100 ]; then
+      if [ -n "$(find "$LDIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir "$LDIR" 2>/dev/null; i=0; continue; fi
+      die "could not acquire $LDIR"
+    fi
+    sleep 0.1
+  done
+  trap 'rmdir "$LDIR" 2>/dev/null' EXIT
+}
+load() { local c; c=$(cat "$F" 2>/dev/null); if jq -e 'type == "array"' <<<"$c" >/dev/null 2>&1; then printf '%s' "$c"; else printf '[]'; fi; }
+save() { local tmp="$F.tmp.$$"; cat > "$tmp" && mv "$tmp" "$F"; }
+fmt() { jq -r '. as $s | if $s < 60 then "<1 min" elif $s < 3600 then "\($s / 60 | floor) min" elif $s < 86400 then "\($s / 3600 | floor)h \(($s % 3600) / 60 | floor)min" else "\($s / 86400 | floor)d \(($s % 86400) / 3600 | floor)h" end' <<<"$1"; }
+norm() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
+
+c="${1:-}"; [ $# -gt 0 ] && shift
+case "$c" in
+  add)
+    kind=orchestrator
+    if [ "${1:-}" = --kind ]; then
+      case "${2:-}" in orchestrator|ticket) kind="$2" ;; *) die "--kind is orchestrator or ticket" ;; esac
+      shift 2
+    fi
+    [ -n "${1:-}" ] && [ -n "${2:-}" ] || die "usage: add [--kind orchestrator|ticket] <KEY> \"<question>\""
+    key=$(norm "$1")
+    acquire
+    load | jq --arg k "$key" --arg q "$2" --arg kind "$kind" --argjson now "$NOW" '. + [{key:$k, question:$q, at:$now, kind:$kind}]' | save
+    echo "waiting: $key"
+    ;;
+  remove)
+    [ -n "${1:-}" ] || die "usage: remove <KEY> [index]"
+    key=$(norm "$1"); idx="${2:-}"
+    case "$idx" in ""|*[!0-9]*) [ -z "$idx" ] || die "index must be a number" ;; esac
+    acquire
+    cur=$(load)
+    n=$(jq --arg k "$key" '[.[] | select(.key == $k)] | length' <<<"$cur")
+    if [ -z "$idx" ]; then
+      jq --arg k "$key" 'map(select(.key != $k))' <<<"$cur" | save
+      echo "removed $n entr$([ "$n" = 1 ] && echo y || echo ies) of $key"
+    else
+      if [ "$idx" -lt 1 ] || [ "$idx" -gt "$n" ]; then echo "hf-wait: $key has $n entr$([ "$n" = 1 ] && echo y || echo ies); no index $idx" >&2; exit 1; fi
+      jq --arg k "$key" --argjson i "$idx" '
+        . as $in | reduce range(0; length) as $p ({o: [], c: 0};
+          if $in[$p].key == $k then (.c += 1) | (if .c == $i then . else .o += [$in[$p]] end) else .o += [$in[$p]] end) | .o' <<<"$cur" | save
+      echo "removed entry $idx of $key"
+    fi
+    ;;
+  list)
+    cur=$(load)
+    if [ "${1:-}" = "--json" ]; then jq -c . <<<"$cur"; exit 0; fi
+    jq -r --argjson now "$NOW" '
+      . as $in | to_entries[] | .key as $p | .value as $e
+      | ([$in[0:$p][] | select(.key == $e.key)] | length + 1) as $i
+      | [$e.key, ($i | tostring), (($now - $e.at) | if . < 0 then 0 else . end | tostring), $e.question] | @tsv' <<<"$cur" |
+      while IFS=$'\t' read -r k i secs q; do printf '%s\t%s\t%s\t%s\n' "$k" "$i" "$(fmt "$secs")" "$q"; done
+    ;;
+  *) die "usage: hf-wait add|remove|list ..." ;;
+esac

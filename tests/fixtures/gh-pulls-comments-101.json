@@ -1,0 +1,56 @@
+[
+ {
+  "id": 4600000001,
+  "user": {
+   "login": "bob"
+  },
+  "body": "synthetic review comment 1",
+  "path": "app/models/upload.rb",
+  "line": 11
+ },
+ {
+  "id": 4600000002,
+  "user": {
+   "login": "bob"
+  },
+  "body": "synthetic review comment 2",
+  "path": "app/models/upload.rb",
+  "line": 12
+ },
+ {
+  "id": 4600000003,
+  "user": {
+   "login": "review-bot[bot]"
+  },
+  "body": "synthetic review comment 3",
+  "path": "app/models/upload.rb",
+  "line": 13
+ },
+ {
+  "id": 4600000004,
+  "user": {
+   "login": "bob"
+  },
+  "body": "synthetic review comment 4",
+  "path": "app/models/upload.rb",
+  "line": 14
+ },
+ {
+  "id": 4600000005,
+  "user": {
+   "login": "carol"
+  },
+  "body": "synthetic review comment 5",
+  "path": "app/models/upload.rb",
+  "line": 15
+ },
+ {
+  "id": 4600000006,
+  "user": {
+   "login": "sam"
+  },
+  "body": "synthetic review comment 6",
+  "path": "app/models/upload.rb",
+  "line": 16
+ }
+]

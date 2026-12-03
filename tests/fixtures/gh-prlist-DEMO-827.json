@@ -1,0 +1,52 @@
+[
+ {
+  "number": 101,
+  "state": "MERGED",
+  "headRefName": "DEMO-827",
+  "baseRefName": "master",
+  "title": "DEMO-827: Add file uploads to the settings page",
+  "url": "https://github.com/example/app/pull/101",
+  "isDraft": false,
+  "mergedAt": null
+ },
+ {
+  "number": 104,
+  "state": "MERGED",
+  "headRefName": "DEMO-826",
+  "baseRefName": "master",
+  "title": "DEMO-826: Shared upload component (follow-up of DEMO-827)",
+  "url": "https://github.com/example/app/pull/104",
+  "isDraft": false,
+  "mergedAt": null
+ },
+ {
+  "number": 107,
+  "state": "MERGED",
+  "headRefName": "DEMO-1462-autosave",
+  "baseRefName": "master",
+  "title": "DEMO-1462: Autosave fields (mentions DEMO-827)",
+  "url": "https://github.com/example/app/pull/107",
+  "isDraft": false,
+  "mergedAt": null
+ },
+ {
+  "number": 98,
+  "state": "MERGED",
+  "headRefName": "DEMO-1221-rules",
+  "baseRefName": "master",
+  "title": "DEMO-1221 Custom rules",
+  "url": "https://github.com/example/app/pull/98",
+  "isDraft": false,
+  "mergedAt": null
+ },
+ {
+  "number": 97,
+  "state": "MERGED",
+  "headRefName": "DEMO-765-messages",
+  "baseRefName": "master",
+  "title": "DEMO-765 Message limits",
+  "url": "https://github.com/example/app/pull/97",
+  "isDraft": false,
+  "mergedAt": null
+ }
+]

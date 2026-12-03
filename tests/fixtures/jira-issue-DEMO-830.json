@@ -1,0 +1,41 @@
+{
+  "key": "DEMO-830",
+  "fields": {
+    "status": {
+      "name": "In Progress"
+    },
+    "updated": "2026-11-25T09:00:00.000-0600",
+    "description": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "Space images frontend"
+            }
+          ]
+        }
+      ]
+    },
+    "comment": {
+      "comments": [
+        {
+          "id": "1001",
+          "author": {
+            "displayName": "Erin"
+          },
+          "body": {
+            "type": "doc",
+            "version": 1,
+            "content": []
+          }
+        }
+      ],
+      "total": 1
+    },
+    "summary": "Fixture ticket summary"
+  }
+}

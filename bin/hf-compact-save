@@ -1,0 +1,20 @@
+#!/bin/bash
+# hf-compact-save — store a /smart-compact draft (Herdr Flow). Run by the session itself through Bash right after
+# the smart-compact skill: the context guard lets this command through even above the threshold.
+#   hf-compact-save <KEY|orchestrator> <file|->      (- reads the draft from stdin)
+# Writes state/compact/<NAME>.txt (NAME = the upper-case ticket key, or `orchestrator`), atomically. Empty drafts are refused.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+[ -f "${HF_CONFIG:-$HF_HOME/config.sh}" ] && . "${HF_CONFIG:-$HF_HOME/config.sh}"
+die() { echo "hf-compact-save: $*" >&2; exit 1; }
+[ $# -eq 2 ] || die "usage: hf-compact-save <KEY|orchestrator> <file|->"
+name=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+if [ "$name" = ORCHESTRATOR ]; then name=orchestrator
+else printf '%s\n' "$name" | grep -qxE "${HF_TICKET_RE:-}" || die "not a ticket key here (nor 'orchestrator'): $1"; fi
+D="$HF_HOME/state/compact"
+mkdir -p "$D" || die "cannot create $D"
+tmp="$D/$name.txt.tmp.$$"
+if [ "$2" = "-" ]; then cat > "$tmp"; else [ -f "$2" ] || die "no such file: $2"; cat "$2" > "$tmp"; fi
+if ! grep -q '[^[:space:]]' "$tmp"; then rm -f "$tmp"; die "the draft is empty"; fi
+mv "$tmp" "$D/$name.txt"
+echo "$D/$name.txt"

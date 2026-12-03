@@ -1,0 +1,64 @@
+#!/bin/bash
+# hf-compact-self — compact the ORCHESTRATOR's own session (Herdr Flow). A session cannot run /compact on itself, so a
+# background helper waits for the orchestrator's turn to end and then types `/compact <instructions>` into its terminal
+# with `hc keys`, then Enter.
+#   hf-compact-self "<instructions>"          schedule it and return at once (the helper runs detached)
+#   hf-compact-self --foreground "<instructions>"   run inline (tests)
+# `hc keys` presses named keys only: letters, digits, space and  / . , ; ' - = \ `  are typed as they are; ANY OTHER
+# character (: ( ) " ? ! % & ...) becomes a space, because shifted symbols are not typeable. Write the instructions in plain
+# words. Needs the terminal to be idle (not "working") on 2 polls in a row; gives up after HF_COMPACT_SELF_TIMEOUT polls of HF_POLL s (600 x 1).
+# Terminal: HF_ORCH_TERM (default `orchestrator`, its hc name), else $HC_TERMINAL_ID.
+# Injection for tests: HC_BIN HF_DRY_RUN=1 HF_POLL HF_COMPACT_SELF_TIMEOUT HF_ORCH_TERM.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/hfterm.sh" || exit 1
+fg=0
+[ "${1:-}" = "--foreground" ] && { fg=1; shift; }
+[ $# -eq 1 ] && [ -n "$1" ] || { echo "usage: hf-compact-self [--foreground] \"<instructions>\"" >&2; exit 1; }
+instr="$1"
+TERM_NAME="${HF_ORCH_TERM:-orchestrator}"
+if ! "$HC_BIN" get "$TERM_NAME" --json >/dev/null 2>&1; then
+  [ -n "${HC_TERMINAL_ID:-}" ] && TERM_NAME="$HC_TERMINAL_ID"
+fi
+LOG="$HF_HOME/state/compact-self.log"
+
+if [ "$fg" = 0 ]; then
+  mkdir -p "$HF_HOME/state"
+  nohup "$0" --foreground "$instr" >> "$LOG" 2>&1 < /dev/null &
+  echo "scheduled: /compact will be typed into $TERM_NAME when its turn ends (log: $LOG)"
+  exit 0
+fi
+
+# keys_for TEXT -> one key name per line
+keys_for() {
+  printf '%s' "$1" | tr '\n\t' '  ' | LC_ALL=C sed "s/[^A-Za-z0-9 \/.,;'=\\\\\`-]/ /g" | tr -s ' ' | LC_ALL=C awk '
+    { n = length($0); for (i = 1; i <= n; i++) { c = substr($0, i, 1)
+        if (c == " ") print "space"; else if (c ~ /[A-Z]/) print "shift+" tolower(c); else print c } }'
+}
+status() { "$HC_BIN" get "$TERM_NAME" --json 2>/dev/null | jq -r '.status.state // ""' 2>/dev/null; }
+
+poll="${HF_POLL:-1}"; max="${HF_COMPACT_SELF_TIMEOUT:-600}"; waited=0; calm=0
+while :; do
+  st=$(status)
+  if [ -n "$st" ] && ! hft_busy "$st"; then calm=$((calm + 1)); else calm=0; fi
+  [ "$calm" -ge 2 ] && break
+  if [ "$waited" -ge "$max" ]; then echo "$(date +%H:%M:%S) hf-compact-self: $TERM_NAME did not go idle in ${max}s; gave up"; exit 2; fi
+  sleep "$poll"; waited=$((waited + 1))
+done
+text=$(printf '/compact %s' "$instr")
+keys=$(keys_for "$text")
+if [ "${HF_DRY_RUN:-0}" = 1 ]; then echo "DRY: hc keys $TERM_NAME $(printf "%s" "$keys" | tr "\n" " ") enter"; exit 0; fi
+# chunks of 40 keys per call. Not through xargs: xargs reads quotes and backslashes, so an apostrophe in the
+# instructions ("the role file's path") ended with "unterminated quote" and nothing typed.
+chunk=(); fail=0
+while IFS= read -r k; do
+  [ -n "$k" ] || continue
+  chunk+=("$k")
+  if [ "${#chunk[@]}" -ge 40 ]; then "$HC_BIN" keys "$TERM_NAME" "${chunk[@]}" >/dev/null || fail=1; chunk=(); fi
+done <<EOF_KEYS
+$keys
+EOF_KEYS
+[ "${#chunk[@]}" -gt 0 ] && { "$HC_BIN" keys "$TERM_NAME" "${chunk[@]}" >/dev/null || fail=1; }
+[ "$fail" = 0 ] || { echo "hf-compact-self: hc keys failed"; exit 2; }
+"$HC_BIN" keys "$TERM_NAME" enter >/dev/null
+echo "$(date +%H:%M:%S) hf-compact-self: typed /compact into $TERM_NAME"

@@ -1,0 +1,114 @@
+#!/bin/bash
+# hf-orch — `hf o`: open, focus or resume the orchestrator's Herdr tab "Orchestrator" (Herdr Flow).
+#   - a tab "Orchestrator" with a live Claude terminal: select it and (re)pin the terminal. Nothing is started.
+#   - otherwise: a dead tab of that name is closed, and a new tab opens in the current space, folder $HF_HOME, running
+#     the orchestrator: `claude --name orchestrator --session-id <id>` (first run; the id is saved in state/orchestrator.id)
+#     or `--resume <id>` (a saved id), with roles/orchestrator.md as the first message; the new terminal is pinned.
+#   - the orchestrator starts its own hf-watch as a child (its role says so; the first message repeats the command).
+#   - ~/.config/herdr-core/config.toml gets `wait_timeout = 3600` (other settings kept), so `hc wait` checks in hourly.
+#     The core reads it at its next start; this script never restarts a core.
+# Injection for tests: HF_HERDR_BIN HF_CLAUDE_BIN HF_CLAUDE_CMD HF_ROLES_DIR HF_CORE_CONFIG HF_DRY_RUN=1 HF_TAB_NAME.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 1
+command -v jq >/dev/null 2>&1 || { echo "hf-orch: jq is required" >&2; exit 2; }
+HERDR_BIN="${HF_HERDR_BIN:-herdr-app}"
+ROLES_DIR="${HF_ROLES_DIR:-$HF_HOME/roles}"
+CORE_CFG="${HF_CORE_CONFIG:-$HOME/.config/herdr-core/config.toml}"
+TAB="${HF_TAB_NAME:-Orchestrator}"
+IDF="$HF_HOME/state/orchestrator.id"
+if [ -n "${HF_CLAUDE_BIN:-}" ]; then CLAUDE=("$HF_CLAUDE_BIN")
+else eval "CLAUDE=(${HF_CLAUDE_CMD:-claude})"; fi
+die() { echo "hf-orch: $*" >&2; exit 1; }
+dry() { [ "${HF_DRY_RUN:-0}" = 1 ]; }
+# do_herdr ARGS... -> `herdr-app do ARGS...` (printed instead under HF_DRY_RUN=1)
+do_herdr() { if dry; then printf 'DRY: %s do %s\n' "$HERDR_BIN" "$*"; else "$HERDR_BIN" do "$@" >/dev/null; fi; }
+
+# --- core config: wait_timeout = 3600 ---
+ensure_core_config() {
+  local want='wait_timeout = 3600' tmp
+  if dry; then echo "DRY: set '$want' in $CORE_CFG"; return 0; fi
+  mkdir -p "$(dirname "$CORE_CFG")" || return 0
+  if [ ! -f "$CORE_CFG" ]; then printf '%s\n' "$want" > "$CORE_CFG"; return 0; fi
+  if grep -qE '^[[:space:]]*wait_timeout[[:space:]]*=' "$CORE_CFG"; then
+    grep -qE '^[[:space:]]*wait_timeout[[:space:]]*=[[:space:]]*3600[[:space:]]*(#.*)?$' "$CORE_CFG" && return 0
+    tmp="$CORE_CFG.tmp.$$"
+    sed -E "s/^[[:space:]]*wait_timeout[[:space:]]*=.*/$want/" "$CORE_CFG" > "$tmp" && mv "$tmp" "$CORE_CFG"
+  else
+    # a top-level key must come before the first [table]
+    tmp="$CORE_CFG.tmp.$$"
+    if grep -qE '^\[' "$CORE_CFG"; then
+      awk -v w="$want" '!d && /^\[/ { print w; print ""; d = 1 } { print }' "$CORE_CFG" > "$tmp" && mv "$tmp" "$CORE_CFG"
+    else
+      { cat "$CORE_CFG"; [ -z "$(tail -c1 "$CORE_CFG")" ] || echo; echo "$want"; } > "$tmp" && mv "$tmp" "$CORE_CFG"
+    fi
+  fi
+}
+
+# --- the tab, from `herdr-app ls` ---
+LS=""
+read_ls() { LS=$("$HERDR_BIN" ls 2>/dev/null); jq -e '.spaces' <<<"$LS" >/dev/null 2>&1 || LS='{"spaces":[]}'; }
+# find_tab -> "tab_id<TAB>claude terminal or empty"; nothing when no such tab
+find_tab() {
+  jq -r --arg n "$TAB" '[.spaces[].tabs[] | select((.name // "") | ascii_downcase == ($n | ascii_downcase))]
+    | if length == 0 then empty else (.[0] | [.id, ([.terminals[]? | select(.app == "claude-code") | .terminal][0] // "")] | @tsv) end' <<<"$LS"
+}
+
+ensure_core_config
+
+read_ls
+found=$(find_tab); tabid="${found%%$'\t'*}"; term=""
+[ -n "$found" ] && term="${found#*$'\t'}"
+# herdr-app keeps app=claude-code after Claude exits to the shell; hc knows what runs now.
+if [ -n "$term" ]; then
+  now=$("${HC_BIN:-hc}" ls --json 2>/dev/null | jq -r --arg t "$term" '[.terminals[]? | select(.address == $t) | .agent][0] // ""' 2>/dev/null)
+  [ -z "$now" ] || [ "$now" = claude-code ] || [ "$now" = claude ] || term=""
+fi
+if [ -n "$term" ]; then
+  do_herdr tab.select --id "$tabid" || die "tab.select failed"
+  do_herdr terminal.pin --terminal "$term" --pinned true
+  echo "orchestrator: already running in tab $TAB ($term); focused"
+  exit 0
+fi
+# a tab of that name without a live Claude is dead: close it before opening the new one
+if [ -n "$tabid" ]; then
+  do_herdr tab.close --id "$tabid" --confirmed true || die "tab.close failed"
+fi
+
+sid=$(cat "$IDF" 2>/dev/null | tr -d '[:space:]')
+if [ -n "$sid" ]; then mode=resume; else mode=new; sid=$(uuidgen | tr '[:upper:]' '[:lower:]'); fi
+if [ "$mode" = new ]; then
+  if [ -f "$ROLES_DIR/orchestrator.md" ]; then role=$(cat "$ROLES_DIR/orchestrator.md")
+  else
+    role="You are the Herdr Flow orchestrator. Your role file ($ROLES_DIR/orchestrator.md) is missing: tell the user and stop."
+    echo "hf-orch: $ROLES_DIR/orchestrator.md is missing; using a placeholder" >&2
+  fi
+  msg="$role
+
+$(hf_lang_line)
+
+Home: $HF_HOME. Start the watcher now as your child: hc run --bg --name hf-watch -- $HF_HOME/bin/hf-watch"
+else
+  msg="You were restarted (hf o resumed session $sid). Follow the recovery steps in your role: rebuild from BOARD.md, state/events.log and state/waiting.json, restart hf-watch (hc run --bg --name hf-watch -- $HF_HOME/bin/hf-watch), check every STATUS, turn dead working sessions into lost, then report what was, what is pending and what you resumed."
+fi
+set -- "${CLAUDE[@]}" --name orchestrator
+if [ "$mode" = resume ]; then set -- "$@" --resume "$sid"; else set -- "$@" --session-id "$sid"; fi
+# The orchestrator runs its own tools without prompts; this session only, not settings.json.
+set -- "$@" --allowedTools "Bash(hf-task:*) Bash(hf-wait:*) Bash(hf-board:*) Bash(hf-compact-session:*) Bash(hf-compact-self:*) Bash(hf-done:*) Bash(hf-water:*) Bash(hf-drop:*) Bash(hf-status:*) Bash(hf-jira-ro:*) Bash(hf:*) Bash(hc wait:*) Bash(hc run:*) Bash(hc ls:*) Bash(hc get:*)"
+# --allowedTools takes several values: `--` ends it so the message stays the prompt.
+set -- "$@" -- "$msg"
+argv=$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')
+if ! dry; then mkdir -p "$HF_HOME/state" && printf '%s\n' "$sid" > "$IDF"; fi
+do_herdr tab.new --name "$TAB" --folder "$HF_HOME" --argv "$argv" || die "herdr-app tab.new failed"
+if dry; then echo "orchestrator: would $([ "$mode" = resume ] && echo resume || echo start) session $sid in tab $TAB"; exit 0; fi
+# pin the new terminal: it is the Claude terminal of the tab we just made (wait briefly for it to register)
+i=0; term=""
+while [ "$i" -lt 20 ]; do
+  read_ls; found=$(find_tab); term="${found#*$'\t'}"
+  [ -n "$found" ] && [ -n "$term" ] && break
+  term=""; sleep "${HF_POLL:-0.5}"; i=$((i + 1))
+done
+if [ -n "$term" ]; then do_herdr terminal.pin --terminal "$term" --pinned true
+else echo "hf-orch: the new terminal did not show up in $HERDR_BIN ls; not pinned (pin it by hand)" >&2; fi
+verb=started; [ "$mode" = resume ] && verb=resumed
+echo "orchestrator: $verb session $sid in tab $TAB${term:+ ($term)}"

@@ -1,0 +1,86 @@
+#!/bin/bash
+# hf-watch — the watcher loop (Herdr Flow, runs as the orchestrator's child). No LLM.
+# Every HF_INTERVAL_SESSIONS it runs hf-probe (with --forge every HF_INTERVAL_FORGE). New events go to
+# state/events.log and to stdout; after a pass that produced events it EXITS 0 (the orchestrator waits on it with
+# `hc wait --children any`), otherwise it keeps running.
+# It also emits the orchestrator's schedules, inside work time only (HF_WORK_HOURS, HF_WORK_DAYS): `checkin` every
+# HF_CHECKIN, `water` every HF_WATER (default 30 min, 0 = off), and `daily_summary` once per work day from HF_DAILY_AT
+# (default 18) on, when the orchestrator lists every "Waiting for you" item.
+# Injection for tests: HF_PROBE_BIN HF_WATCH_MAX_PASSES (0 = no limit) HF_WATCH_SLEEP (command run instead of `sleep N`)
+# HF_NOW_FILE (epoch read each pass) HF_NOW_EPOCH.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 1
+command -v jq >/dev/null 2>&1 || { echo "hf-watch: jq is required" >&2; exit 2; }
+S="$HF_HOME/state"; W="$S/watch"; EVENTS="$S/events.log"
+PROBE="${HF_PROBE_BIN:-$HF_HOME/bin/hf-probe}"
+I_SESS="${HF_INTERVAL_SESSIONS:-60}"; I_FORGE="${HF_INTERVAL_FORGE:-300}"
+CHECKIN="${HF_CHECKIN:-3600}"; MAXP="${HF_WATCH_MAX_PASSES:-0}"
+MACHINE="${HF_MACHINE:-local}"
+mkdir -p "$W"
+
+now() { if [ -n "${HF_NOW_FILE:-}" ] && [ -f "$HF_NOW_FILE" ]; then cat "$HF_NOW_FILE"; else echo "${HF_NOW_EPOCH:-$(date +%s)}"; fi; }
+stamp() { date -r "$1" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -d "@$1" +%Y-%m-%dT%H:%M:%S; }
+mkev() { # MACHINE TICKET TYPE REF DETAIL [EXTRA_JSON]
+  local extra="${6:-}"; [ -n "$extra" ] || extra='{}'
+  jq -cn --arg ts "$(stamp "$NOW")" --arg m "$1" --arg t "$2" --arg ty "$3" --arg r "$4" --arg d "$5" --argjson x "$extra" \
+    '{ts:$ts,machine:$m,ticket:$t,type:$ty,ref:$r,detail:$d} + $x'
+}
+jsonlines() { jq -c 'select(type == "object" and has("type"))' 2>/dev/null; }
+atomic() { local tmp="$1.tmp.$$"; cat > "$tmp" && mv "$tmp" "$1"; }
+
+sched() { # emits checkin, water and daily_summary into $EV
+  local f="$W/_sched.json" cur last h d dow wh wd work da
+  cur=$(cat "$f" 2>/dev/null); jq -e . <<<"$cur" >/dev/null 2>&1 || cur='{}'
+  d=$(date -r "$NOW" +%Y-%m-%d 2>/dev/null || date -d "@$NOW" +%Y-%m-%d); h=$(( 10#$(date -r "$NOW" +%H 2>/dev/null || date -d "@$NOW" +%H) ))
+  dow=$(date -r "$NOW" +%u 2>/dev/null || date -d "@$NOW" +%u)
+  # Work time only (HF_WORK_HOURS "first-last" hour, HF_WORK_DAYS "first-last" ISO weekday): nights and
+  # weekends wake the orchestrator only for real events, never for a check-in or a reminder.
+  wh="${HF_WORK_HOURS:-8-19}"; wd="${HF_WORK_DAYS:-1-5}"; work=0
+  [ "$h" -ge "${wh%-*}" ] && [ "$h" -le "${wh#*-}" ] && [ "$dow" -ge "${wd%-*}" ] && [ "$dow" -le "${wd#*-}" ] && work=1
+  last=$(jq -r '.checkin // empty' <<<"$cur")
+  if [ "$work" = 0 ]; then cur=$(jq -c --argjson n "$NOW" '.checkin = $n' <<<"$cur")
+  elif [ -z "$last" ]; then cur=$(jq -c --argjson n "$NOW" '.checkin = $n' <<<"$cur")
+  elif [ $((NOW - last)) -ge "$CHECKIN" ]; then
+    EV="$EV$(mkev "$MACHINE" "" checkin "" "$(( (NOW - last) / 60 )) min since the last check-in")
+"
+    cur=$(jq -c --argjson n "$NOW" '.checkin = $n' <<<"$cur")
+  fi
+  # water reminder every HF_WATER seconds (default 30 min, 0 turns it off), work time only
+  last=$(jq -r '.water // empty' <<<"$cur")
+  if [ "$work" = 0 ] || [ "${HF_WATER:-1800}" = 0 ]; then cur=$(jq -c --argjson n "$NOW" '.water = $n' <<<"$cur")
+  elif [ -z "$last" ]; then cur=$(jq -c --argjson n "$NOW" '.water = $n' <<<"$cur")
+  elif [ $((NOW - last)) -ge "${HF_WATER:-1800}" ]; then
+    EV="$EV$(mkev "$MACHINE" "" water "" "$(( (NOW - last) / 60 )) min since the last reminder")
+"
+    cur=$(jq -c --argjson n "$NOW" '.water = $n' <<<"$cur")
+  fi
+  # End-of-day summary: `daily_summary` once per work day from HF_DAILY_AT (default 18) on, only inside work hours (or that
+  # first hour). Seeded without firing when the loop starts after it on a day it has not fired; before it, it fires at it.
+  da=$(( 10#${HF_DAILY_AT:-18} )); last=$(jq -r '.daily // empty' <<<"$cur")
+  if [ "$dow" -ge "${wd%-*}" ] && [ "$dow" -le "${wd#*-}" ] && [ "$h" -ge "$da" ] && { [ "$h" -le "${wh#*-}" ] || [ "$h" = "$da" ]; }; then
+    if [ -n "$last" ] && [ "$last" != "$d" ]; then EV="$EV$(mkev "$MACHINE" "" daily_summary "" "end of day $d: summary of what is waiting for you")
+"; fi
+    cur=$(jq -c --arg s "$d" '.daily = $s' <<<"$cur")
+  elif [ -z "$last" ]; then cur=$(jq -c '.daily = "0"' <<<"$cur"); fi
+  printf '%s\n' "$cur" | atomic "$f"
+}
+
+pass=0; lastforge=0
+while :; do
+  NOW=$(now); pass=$((pass + 1)); EV=""
+  fl=""
+  if [ "$lastforge" = 0 ] || [ $((NOW - lastforge)) -ge "$I_FORGE" ]; then fl="--forge"; lastforge="$NOW"; fi
+  # shellcheck disable=SC2086
+  out=$("$PROBE" $fl 2>/dev/null) && EV="$EV$(printf '%s\n' "$out" | jsonlines)
+"
+  sched
+  EV=$(printf '%s\n' "$EV" | jsonlines)
+  if [ -n "$EV" ]; then
+    printf '%s\n' "$EV" >> "$EVENTS"
+    printf '%s\n' "$EV"
+    exit 0
+  fi
+  [ "$MAXP" -gt 0 ] && [ "$pass" -ge "$MAXP" ] && exit 0
+  if [ -n "${HF_WATCH_SLEEP:-}" ]; then $HF_WATCH_SLEEP "$I_SESS"; else sleep "$I_SESS"; fi
+done

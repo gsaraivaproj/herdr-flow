@@ -1,0 +1,144 @@
+{
+ "data": {
+  "repository": {
+   "pullRequest": {
+    "reviewThreads": {
+     "nodes": [
+      {
+       "isResolved": true,
+       "firstC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "review-bot"
+          }
+         }
+        ]
+       },
+       "lastC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "sam"
+          },
+          "createdAt": "2026-12-02T18:00:00Z"
+         }
+        ]
+       }
+      },
+      {
+       "isResolved": true,
+       "firstC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "bob"
+          }
+         }
+        ]
+       },
+       "lastC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "sam"
+          },
+          "createdAt": "2026-12-02T18:00:00Z"
+         }
+        ]
+       }
+      },
+      {
+       "isResolved": true,
+       "firstC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "bob"
+          }
+         }
+        ]
+       },
+       "lastC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "sam"
+          },
+          "createdAt": "2026-12-02T18:00:00Z"
+         }
+        ]
+       }
+      },
+      {
+       "isResolved": false,
+       "firstC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "bob"
+          }
+         }
+        ]
+       },
+       "lastC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "sam"
+          },
+          "createdAt": "2026-12-02T18:00:00Z"
+         }
+        ]
+       }
+      },
+      {
+       "isResolved": true,
+       "firstC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "bob"
+          }
+         }
+        ]
+       },
+       "lastC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "sam"
+          },
+          "createdAt": "2026-12-02T18:00:00Z"
+         }
+        ]
+       }
+      },
+      {
+       "isResolved": false,
+       "firstC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "bob"
+          }
+         }
+        ]
+       },
+       "lastC": {
+        "nodes": [
+         {
+          "author": {
+           "login": "sam"
+          },
+          "createdAt": "2026-12-02T18:00:00Z"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  }
+ }
+}

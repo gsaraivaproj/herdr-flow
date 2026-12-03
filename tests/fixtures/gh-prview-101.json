@@ -1,0 +1,169 @@
+{
+ "number": 101,
+ "title": "DEMO-827: Add file uploads to the settings page",
+ "url": "https://github.com/example/app/pull/101",
+ "state": "MERGED",
+ "isDraft": false,
+ "mergeable": "UNKNOWN",
+ "mergeStateStatus": "UNKNOWN",
+ "reviewDecision": "APPROVED",
+ "baseRefName": "master",
+ "headRefName": "DEMO-827",
+ "headRefOid": "5e9045b48415d287ca0e1ff860510f0982d0d061",
+ "mergedBy": {
+  "login": "sam",
+  "is_bot": false
+ },
+ "mergedAt": "2026-11-24T17:49:38Z",
+ "statusCheckRollup": [
+  {
+   "__typename": "CheckRun",
+   "name": "lint",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "detailsUrl": "https://example.com/ci/lint"
+  },
+  {
+   "__typename": "CheckRun",
+   "name": "unit tests",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "detailsUrl": "https://example.com/ci/unit tests"
+  },
+  {
+   "__typename": "CheckRun",
+   "name": "e2e tests",
+   "status": "COMPLETED",
+   "conclusion": "SKIPPED",
+   "detailsUrl": "https://example.com/ci/e2e tests"
+  },
+  {
+   "__typename": "CheckRun",
+   "name": "build",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "detailsUrl": "https://example.com/ci/build"
+  },
+  {
+   "__typename": "CheckRun",
+   "name": "coverage",
+   "status": "COMPLETED",
+   "conclusion": "SKIPPED",
+   "detailsUrl": "https://example.com/ci/coverage"
+  },
+  {
+   "__typename": "CheckRun",
+   "name": "informational review",
+   "status": "COMPLETED",
+   "conclusion": "NEUTRAL",
+   "detailsUrl": "https://example.com/ci/informational review"
+  },
+  {
+   "__typename": "CheckRun",
+   "name": "Approval Gate",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "detailsUrl": "https://example.com/ci/Approval Gate"
+  },
+  {
+   "__typename": "StatusContext",
+   "context": "ci/smoke",
+   "state": "SUCCESS"
+  }
+ ],
+ "latestReviews": [
+  {
+   "state": "COMMENTED",
+   "author": {
+    "login": "review-bot"
+   },
+   "submittedAt": "2026-11-23T19:38:32Z",
+   "commit": {
+    "oid": ""
+   }
+  },
+  {
+   "state": "APPROVED",
+   "author": {
+    "login": "dave"
+   },
+   "submittedAt": "2026-11-20T15:20:30Z",
+   "commit": {
+    "oid": ""
+   }
+  },
+  {
+   "state": "APPROVED",
+   "author": {
+    "login": "carol"
+   },
+   "submittedAt": "2026-11-24T15:16:17Z",
+   "commit": {
+    "oid": ""
+   }
+  },
+  {
+   "state": "APPROVED",
+   "author": {
+    "login": "bob"
+   },
+   "submittedAt": "2026-11-20T16:20:30Z",
+   "commit": {
+    "oid": ""
+   }
+  }
+ ],
+ "reviews": [],
+ "reviewRequests": [],
+ "comments": [
+  {
+   "id": "IC_101_1",
+   "author": {
+    "login": "review-bot"
+   },
+   "body": "synthetic comment 1"
+  },
+  {
+   "id": "IC_101_2",
+   "author": {
+    "login": "github-actions"
+   },
+   "body": "synthetic comment 2"
+  },
+  {
+   "id": "IC_101_3",
+   "author": {
+    "login": "github-actions"
+   },
+   "body": "synthetic comment 3"
+  },
+  {
+   "id": "IC_101_4",
+   "author": {
+    "login": "sam"
+   },
+   "body": "synthetic comment 4"
+  },
+  {
+   "id": "IC_101_5",
+   "author": {
+    "login": "review-bot"
+   },
+   "body": "synthetic comment 5"
+  },
+  {
+   "id": "IC_101_6",
+   "author": {
+    "login": "review-bot"
+   },
+   "body": "synthetic comment 6"
+  },
+  {
+   "id": "IC_101_7",
+   "author": {
+    "login": "github-actions"
+   },
+   "body": "synthetic comment 7"
+  }
+ ]
+}

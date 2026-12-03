@@ -1,0 +1,13 @@
+#!/bin/bash
+# hf-water — the user's water log for the orchestrator's 30-minute reminders (hf-watch emits `water`).
+#   hf-water add <ml>     record what the user says they drank (e.g. 300; "a glass" ≈ 250)
+#   hf-water today        "<total ml> ml today (<n> entries)"
+# Log: state/water.log, one "YYYY-MM-DD HH:MM <ml>" line per entry.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"; LOG="$HF_HOME/state/water.log"
+case "${1:-}" in
+  add) ml="${2:-}"; case "$ml" in ''|*[!0-9]*) echo "hf-water: usage: hf-water add <ml>" >&2; exit 1;; esac
+       mkdir -p "$HF_HOME/state"; echo "$(date '+%Y-%m-%d %H:%M') $ml" >> "$LOG"; "$0" today ;;
+  today) d=$(date +%Y-%m-%d); awk -v d="$d" '$1 == d { t += $3; n++ } END { printf "%d ml today (%d entries)\n", t, n }' "$LOG" 2>/dev/null || echo "0 ml today (0 entries)" ;;
+  *) echo "usage: hf-water add <ml> | hf-water today" >&2; exit 1 ;;
+esac

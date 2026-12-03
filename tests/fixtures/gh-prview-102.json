@@ -1,0 +1,129 @@
+{
+ "number": 102,
+ "title": "DEMO-830: Copy photos between spaces",
+ "url": "https://github.com/example/app/pull/102",
+ "state": "OPEN",
+ "isDraft": false,
+ "mergeable": "MERGEABLE",
+ "mergeStateStatus": "BLOCKED",
+ "reviewDecision": "CHANGES_REQUESTED",
+ "baseRefName": "DEMO-830-migration",
+ "headRefName": "DEMO-830",
+ "headRefOid": "159ab71e092ed638c212d3a4be118f03f5aed5ec",
+ "mergedBy": null,
+ "mergedAt": null,
+ "statusCheckRollup": [
+  {
+   "__typename": "CheckRun",
+   "name": "lint",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "detailsUrl": "https://example.com/ci/lint"
+  },
+  {
+   "__typename": "CheckRun",
+   "name": "unit tests",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "detailsUrl": "https://example.com/ci/unit tests"
+  },
+  {
+   "__typename": "CheckRun",
+   "name": "build",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "detailsUrl": "https://example.com/ci/build"
+  }
+ ],
+ "latestReviews": [
+  {
+   "state": "COMMENTED",
+   "author": {
+    "login": "review-bot"
+   },
+   "submittedAt": "2026-12-02T15:04:44Z",
+   "commit": {
+    "oid": "x"
+   }
+  },
+  {
+   "state": "CHANGES_REQUESTED",
+   "author": {
+    "login": "bob"
+   },
+   "submittedAt": "2026-12-02T17:56:03Z",
+   "commit": {
+    "oid": "y"
+   }
+  }
+ ],
+ "reviewRequests": [
+  {
+   "__typename": "Team",
+   "name": "frontend-reviewers",
+   "slug": "example/frontend-reviewers"
+  }
+ ],
+ "comments": [
+  {
+   "id": "IC_102_1",
+   "author": {
+    "login": "review-bot"
+   },
+   "body": "synthetic comment 1"
+  },
+  {
+   "id": "IC_102_2",
+   "author": {
+    "login": "github-actions"
+   },
+   "body": "synthetic comment 2"
+  },
+  {
+   "id": "IC_102_3",
+   "author": {
+    "login": "sam"
+   },
+   "body": "synthetic comment 3"
+  }
+ ],
+ "author": {
+  "login": "sam"
+ },
+ "mergeCommit": null,
+ "commits": [
+  {
+   "committedDate": "2026-12-02T14:47:50Z",
+   "authors": [
+    {
+     "login": ""
+    },
+    {
+     "login": "claude"
+    }
+   ]
+  },
+  {
+   "committedDate": "2026-12-02T18:02:44Z",
+   "authors": [
+    {
+     "login": ""
+    },
+    {
+     "login": "claude"
+    }
+   ]
+  },
+  {
+   "committedDate": "2026-12-03T12:01:36Z",
+   "authors": [
+    {
+     "login": ""
+    },
+    {
+     "login": "claude"
+    }
+   ]
+  }
+ ]
+}

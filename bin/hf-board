@@ -1,0 +1,160 @@
+#!/bin/bash
+# hf-board — renders ~/.herdr-flow/BOARD.md (Herdr Flow). No LLM.
+#   hf-board [--print]        render the board, write BOARD.md; --print also prints it
+#   hf-board --json           the rows (STATUS files and context) as JSON
+#   hf-board notice "<text>"  append a line to "Recent notices" (what the orchestrator did alone)
+# Waiting for you = every STATUS with state=blocked (with the blocker and its age: the earlier of STATUS `updated` and the
+# probe snapshot's first sight of the blocker) + the orchestrator's own questions in waiting.json. A waiting.json entry is
+# dropped here when its ticket's STATUS was updated after the entry AND the ticket is no longer blocked (or done, or gone).
+# Sections: Waiting for you · In progress · Recent notices · Done (last 7 days).
+# It reads the probe snapshots in state/watch/ (no network): PR state, CI, approvals, review ball, base and blocker states.
+# Review ball: an open PR cell ends with "💬 N to answer" (my turn), "🤖 N bot" or "⏳ waiting on <login>" (reviewer's turn).
+# Injection for tests: HF_HOME HF_CONFIG HF_NOW_EPOCH HF_CTX_DIR.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 1
+command -v jq >/dev/null 2>&1 || { echo "hf-board: jq is required" >&2; exit 2; }
+S="$HF_HOME/state"; W="$S/watch"
+BOARD="$HF_HOME/BOARD.md"
+NOW="${HF_NOW_EPOCH:-$(date +%s)}"
+CTX_DIR="${HF_CTX_DIR:-$HOME/.claude/state/context}"
+
+atomic() { local tmp="$1.tmp.$$"; cat > "$tmp" && mv "$tmp" "$1"; }
+split_list() { printf '%s' "$1" | awk -v RS='; ' 'NF { sub(/^[ \t]+/, ""); sub(/[ \t\n]+$/, ""); if ($0 != "") print }'; }
+to_epoch() { # YYYY-MM-DDTHH:MM[:SS] -> epoch ("" when unparsable)
+  local s="${1%%.*}" e
+  s=$(printf '%s' "$s" | tr 'T' ' ')
+  case "$s" in ????-??-??\ ??:??) s="$s:00" ;; ????-??-??) s="$s 00:00:00" ;; esac
+  e=$(date -j -f "%Y-%m-%d %H:%M:%S" "$s" +%s 2>/dev/null) || e=$(date -d "$s" +%s 2>/dev/null) || e=""
+  printf '%s' "$e"
+}
+fmt_epoch() { date -r "$1" "+$2" 2>/dev/null || date -d "@$1" "+$2"; }
+
+# ---------- rows ----------
+collect() {
+  local dir f key phase upd ue sid pct snap prs blk tickets='[]' t
+  for dir in ${HF_SPECS_DIRS:-}; do
+    for f in "$dir"/*-STATUS.md; do
+      [ -f "$f" ] || continue
+      key=$(hf_field "$f" ticket); [ -n "$key" ] || continue
+      phase=$(hf_field "$f" phase); upd=$(hf_field "$f" updated)
+      ue=$(to_epoch "$upd")
+      if [ "$phase" = done ]; then
+        [ -n "$ue" ] && [ $((NOW - ue)) -le 604800 ] || continue
+      fi
+      sid=$(hf_field "$f" session); pct=""
+      [ -n "$sid" ] && [ -f "$CTX_DIR/$sid.pct" ] && pct=$(cut -d. -f1 < "$CTX_DIR/$sid.pct" | tr -dc '0-9')
+      snap=$(cat "$W/$key.json" 2>/dev/null); jq -e . <<<"$snap" >/dev/null 2>&1 || snap='{}'
+      prs=$(split_list "$(hf_field "$f" prs)" | awk '{print $1}' | jq -R . | jq -cs .)
+      blk=$(split_list "$(hf_field "$f" blockers)" | jq -R . | jq -cs .)
+      t=$(jq -cn --arg ticket "$key" --arg phase "$phase" --arg state "$(hf_field "$f" state)" \
+        --arg next "$(hf_field "$f" next)" --arg blocker "$(hf_field "$f" blocker)" --arg updated "$upd" \
+        --arg ue "$ue" --arg base_pr "$(hf_field "$f" base_pr)" --arg delivery "$(hf_field "$f" delivery)" --arg ctx "$pct" \
+        --argjson prs "$prs" --argjson blk "$blk" --argjson snap "$snap" '
+        {ticket:$ticket, phase:$phase, state:$state, next:$next, blocker:$blocker, updated:$updated,
+         updated_at:(if $ue == "" then null else ($ue | tonumber) end),
+         blocked_since:(if $state != "blocked" then null
+                        else ([(if $ue == "" then empty else ($ue | tonumber) end), ($snap.sess.blk.since // empty)] | if length == 0 then null else min end) end),
+         delivery:$delivery, ctx:(if $ctx == "" then null else ($ctx | tonumber) end),
+         lost:(($snap.sess.lost // 0) == 1),
+         prs: [ $prs[] | . as $r | ($snap.prs[$r] // {}) | {ref:$r, state:(.state // null), ci:(.ci // null),
+                 approved:(.approved // false), changes:(.changes // false), conflict:(.conflict // false), review:(.review // null)} ],
+         base: (if $base_pr == "" then null else {ref:($base_pr | split(" ")[0]), who:(($base_pr | capture("\\((?<w>[^)]*)\\)")? // {w:""}).w), state:($snap.base.state // null)} end),
+         blockers: [ $blk[] | . as $b
+           | if ($b | startswith("ticket:")) then
+               ($b | ltrimstr("ticket:") | split(" ")[0]) as $rest
+               | ($rest | split("#")[0]) as $k
+               | {kind:"ticket", key:$k, ref:(if ($rest | contains("#")) then "#" + ($rest | split("#")[1]) else "" end),
+                  state:($snap.blk[$k].state // null)}
+             else {kind:"decision", text:($b | ltrimstr("decision:"))} end ]}')
+      tickets=$(jq -c --argjson t "$t" '. + [$t]' <<<"$tickets")
+    done
+  done
+  jq -cn --argjson tickets "$tickets" '{tickets:$tickets}'
+}
+
+# ---------- rendering ----------
+render() { # stdin: {nowtxt, now, tickets:[...], waiting:[...], notices:[...], events:[...]}
+  jq -r '
+    def cell: (. // "") | tostring | gsub("\\|"; "\\|") | gsub("\n"; " ");
+    def cut($n): if length > $n then .[0:$n-1] + "…" else . end;
+    def elapsed: (if . < 3600 then "\(. / 60 | floor) min"
+                  elif . < 86400 then "\(. / 3600 | floor)h \((. % 3600) / 60 | floor)min"
+                  else "\(. / 86400 | floor)d \((. % 86400) / 3600 | floor)h" end);
+    def prcell: (.ref + " " + (.state // "?")
+        + (if .state == "merged" or .state == "closed" then ""
+           else " · CI " + (if .ci == "success" then "✓" elif .ci == "failing" then "✗" elif .ci == null then "–" else "…" end)
+                + (if .changes then " · changes requested" elif .approved then " · approved" else " · no approval" end)
+                + (if .conflict then " · conflict" else "" end)
+                + ((.review // {}) as $r | (($r.to_answer // 0) - ($r.to_answer_bots // 0)) as $h
+                   | if $h > 0 or $r.changes_pending_on == "me" then (if $h > 0 then " · 💬 \($h) to answer" else " · 💬 changes to answer" end)
+                     elif ($r.to_answer_bots // 0) > 0 then " · 🤖 \($r.to_answer_bots) bot"
+                     elif ($r.waiting_reviewer // 0) > 0 or $r.changes_pending_on == "reviewer" then " · ⏳ waiting on " + (($r.waiting_on // []) | if length == 0 then "the reviewer" else join(", ") end)
+                     else "" end) end));
+    def basecell: ([ (if .base then "base " + .base.ref + (if .base.who != "" then " (" + .base.who + ")" else "" end) + " " + (.base.state // "?") else empty end) ]
+        + [ .blockers[] | if .kind == "ticket" then "blocker " + .key + (if .ref != "" then " " + .ref else "" end) + " " + (.state // "no PR") else "decision: " + .text end ]
+        | if length == 0 then "–" else join("<br>") end);
+    . as $d
+    | $d.tickets as $all
+    | "# BOARD", "",
+      "_Updated: \($d.nowtxt)_", "",
+      "## ⏳ Waiting for you", "",
+      ( ( [ $all[] | select(.state == "blocked" and .phase != "done")
+            | {key:.ticket, at:(.blocked_since // $d.now), text:("⛔ " + (if .blocker == "" then "blocked" else .blocker end) + (if .next != "" then " · next: " + .next else "" end))} ]
+          + [ $d.waiting[] | {key, at, text:.question} ] ) | sort_by(.at, .key) as $w
+        | if ($w | length) == 0 then "_Nothing is waiting for you._"
+          else ($w[] | "- **\(.key)** · \((($d.now - .at) | if . < 0 then 0 else . end) | elapsed) ago · \(.text)") end ), "",
+      "## 🔄 In progress", "",
+      ( [ $all[] | select(.phase != "done") ] | sort_by(.ticket) as $act
+        | if ($act | length) == 0 then "_No ticket in progress._"
+          else "| Ticket | Phase | State | PR · CI · approvals | Base / blockers | Ctx | Next step |",
+               "|---|---|---|---|---|---|---|",
+               ($act[] | "| \(.ticket) | \(.phase) | \(.state + (if .lost then " (lost)" else "" end)) | \(if (.prs | length) == 0 then "–" else (.prs | map(prcell) | join("<br>")) end | cell) | \(basecell | cell) | \(if .ctx == null then "–" else "\(.ctx)%" end) | \(((if .state == "blocked" and .blocker != "" then "⛔ " + .blocker + (if .next != "" then " · " else "" end) else "" end) + .next) | if . == "" then "–" else . end | cut(90) | cell) |") end ), "",
+      "## 📰 Recent notices", "",
+      ( ($d.notices | .[-8:] | map("- \(.ts) · \(.text)")) as $n
+        | ($d.events | .[-5:] | map("- \(.ts[11:16]) · \(.type)" + (if .ticket != "" then " · \(.ticket)" else "" end) + (if (.ref // "") != "" then " \(.ref)" else "" end) + (if (.detail // "") != "" then " · \(.detail | cut(80))" else "" end))) as $e
+        | if ($n | length) + ($e | length) == 0 then "_No notices._" else ($n[]?), (if ($e | length) > 0 then "", "Latest events:", "", $e[] else empty end) end ), "",
+      "## ✅ Done (last 7 days)", "",
+      ( [ $all[] | select(.phase == "done") ] | sort_by(.updated) | reverse
+        | if length == 0 then "_None._" else .[] | "- **\(.ticket)** · \(if (.prs | length) == 0 then "no PR" else (.prs | map(.ref + " " + (.state // "?")) | join(", ")) end) · done \(.updated[0:10])" end )
+  '
+}
+
+# ---------- commands ----------
+cmd="${1:-}"
+case "$cmd" in
+  --json) collect; exit 0 ;;
+  notice)
+    [ -n "${2:-}" ] || { echo "usage: hf-board notice \"<text>\"" >&2; exit 2; }
+    mkdir -p "$S"
+    printf '%s\t%s\n' "$(fmt_epoch "$NOW" '%H:%M')" "$2" >> "$S/notices.log"
+    exit 0 ;;
+  ""|--print) ;;
+  *) echo "usage: hf-board [--print] | --json | notice \"<text>\"" >&2; exit 2 ;;
+esac
+
+tickets=$(collect | jq -c .tickets)
+waiting=$(jq -c '[.[] | {key, question, at, kind: (.kind // "orchestrator")}]' "$S/waiting.json" 2>/dev/null); [ -n "$waiting" ] || waiting='[]'
+# Auto-drop (only the orchestrator's own questions live in waiting.json; ticket blockers come from STATUS): an entry goes
+# when its ticket's STATUS was updated after the entry was added AND the ticket is no longer blocked (or is done, or is
+# gone). A ticket that is missing counts as gone only for ticket-shaped keys.
+dropped=$(jq -cn --argjson w "$waiting" --argjson all "$tickets" '
+  [ $w[] | . as $e | ($all | map(select(.ticket == $e.key)) | first // null) as $t
+      | select(if $t == null then ($e.key | test("^[A-Z][A-Z0-9]*-[0-9]+$"))
+               else ($t.updated_at != null and $t.updated_at > $e.at and ($t.state != "blocked" or $t.phase == "done")) end) ]')
+if [ "$dropped" != "[]" ] && [ -f "$S/waiting.json" ]; then
+  waiting=$(jq -cn --argjson w "$waiting" --argjson d "$dropped" '[$w[] | . as $e | select($d | any(.key == $e.key and .at == $e.at and .question == $e.question) | not)]')
+  if mkdir "$S/waiting.lock" 2>/dev/null; then   # the same lock hf-wait takes
+    keep=$(jq -c --argjson d "$dropped" '[.[] | . as $e | select($d | any(.key == $e.key and .at == $e.at and .question == $e.question) | not)]' "$S/waiting.json" 2>/dev/null)
+    [ -n "$keep" ] && printf '%s\n' "$keep" | atomic "$S/waiting.json"
+    rmdir "$S/waiting.lock" 2>/dev/null
+  fi
+fi
+notices=$(awk -F'\t' 'NF >= 2 { print }' "$S/notices.log" 2>/dev/null | jq -R 'split("\t") | {ts: .[0], text: (.[1:] | join(" "))}' | jq -cs .); [ -n "$notices" ] || notices='[]'
+events=$(tail -n 5 "$S/events.log" 2>/dev/null | jq -c 'select(type == "object")' 2>/dev/null | jq -cs .); [ -n "$events" ] || events='[]'
+out=$(jq -cn --arg nowtxt "$(fmt_epoch "$NOW" '%Y-%m-%d %H:%M')" --argjson now "$NOW" --argjson tickets "$tickets" \
+  --argjson waiting "$waiting" --argjson notices "$notices" --argjson events "$events" \
+  '{nowtxt:$nowtxt, now:$now, tickets:$tickets, waiting:$waiting, notices:$notices, events:$events}' | render) || { echo "hf-board: render failed" >&2; exit 1; }
+printf '%s\n' "$out" | atomic "$BOARD"
+[ "$cmd" = --print ] && printf '%s\n' "$out"
+exit 0

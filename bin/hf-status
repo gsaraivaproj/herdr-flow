@@ -1,0 +1,124 @@
+#!/bin/bash
+# hf-status — the only writer of STATUS files (Herdr Flow).
+# Used through Bash: a session isolated in a worktree cannot Write/Edit the main checkout.
+#   hf-status create <KEY> --session <id> [--name <n>] [--agent <name>] [--launch-dir <dir>]
+#                          [--worktree <paths>] [--branch <b>]
+#   hf-status set <KEY> field=value [field=value ...]   (a phase change prints roles/<phase>.md)
+#   hf-status log <KEY> "text"
+#   hf-status get <KEY> [field]
+# List fields (worktree, blockers, prs) are set whole, items separated by "; ".
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 1
+
+# Settable fields. ticket, session and updated are never set by hand.
+FIELDS="machine project name phase state agent launch_dir worktree branch base base_pr base_sha blockers prs delivery next blocker"
+die() { echo "hf-status: $*" >&2; exit 1; }
+now_iso() { printf '%s' "${HF_NOW:-$(date '+%Y-%m-%dT%H:%M')}"; }
+now_log() { now_iso | tr 'T' ' '; }
+
+# yaml_value VALUE -> null, a bare word, or a double-quoted string (" becomes ')
+yaml_value() {
+  if [ -z "$1" ] || [ "$1" = null ]; then printf 'null'
+  elif printf '%s' "$1" | grep -qE '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$'; then printf '%s' "$1"
+  else printf '"%s"' "$(printf '%s' "$1" | tr '"' "'")"; fi
+}
+
+# set_field FILE FIELD VALUE -> replace FIELD in the frontmatter, or add it before the closing ---
+set_field() {
+  local f="$1" k="$2" v tmp
+  v=$(yaml_value "$3")
+  tmp=$(mktemp "$f.XXXXXX") || die "cannot write $f"
+  awk -v k="$k" -v v="$v" '
+    NR == 1 { print; next }
+    !done && $0 == "---" { if (!seen) print k ": " v; done = 1; print; next }
+    !done && index($0, k ":") == 1 { print k ": " v; seen = 1; next }
+    { print }' "$f" > "$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; die "cannot write $f"; }
+}
+
+cmd="${1:-}"
+key=$(printf '%s' "${2:-}" | tr '[:lower:]' '[:upper:]')
+[ -n "$cmd" ] && [ -n "$key" ] || die "usage: hf-status create|set|log|get <KEY> ..."
+printf '%s\n' "$key" | grep -qxE "${HF_TICKET_RE:-}" || die "not a ticket key here: $key"
+shift 2
+
+case "$cmd" in
+  create)
+    sid=""; name=""; agent=""; launch=""; wt=""; br=""
+    while [ $# -gt 0 ]; do
+      [ $# -ge 2 ] || die "option needs a value: $1"
+      case "$1" in
+        --session) sid="$2" ;;
+        --name) name="$2" ;;
+        --agent) agent="$2" ;;
+        --launch-dir) launch="$2" ;;
+        --worktree) wt="$2" ;;
+        --branch) br="$2" ;;
+        *) die "unknown option: $1" ;;
+      esac
+      shift 2
+    done
+    [ -n "$sid" ] || die "create needs --session <id>"
+    home=$(hf_status_home "$PWD") || die "no folder for STATUS files"
+    f="$home/$key-STATUS.md"
+    [ -e "$f" ] && die "$f already exists (session $(hf_field "$f" session))"
+    mkdir -p "$home" || die "cannot create $home"
+    tmp=$(mktemp "$f.XXXXXX") || die "cannot write $f"
+    sed -e "s|^- <log time> ·|- $(now_log) ·|" "$HF_HOME/status-template.md" > "$tmp" || die "cannot read the template"
+    mv "$tmp" "$f"
+    set_field "$f" ticket "$key"
+    set_field "$f" machine "${HF_MACHINE:-}"
+    set_field "$f" project "$(basename "$(dirname "$(dirname "$home")")")"
+    set_field "$f" name "$name"
+    set_field "$f" session "$sid"
+    set_field "$f" agent "$agent"
+    set_field "$f" launch_dir "$launch"
+    set_field "$f" worktree "$wt"
+    set_field "$f" branch "$br"
+    set_field "$f" updated "$(now_iso)"
+    hf_sync_label "$f"
+    echo "$f"
+    ;;
+  set)
+    f=$(hf_status_for_key "$key" "$PWD") || die "no STATUS for $key (create it first)"
+    [ $# -gt 0 ] || die "set needs field=value"
+    newphase=""
+    for kv in "$@"; do
+      k="${kv%%=*}"; v="${kv#*=}"
+      [ "$k" != "$kv" ] || die "not field=value: $kv"
+      case " $FIELDS " in *" $k "*) ;; *) die "unknown or read-only field: $k" ;; esac
+      case "$k" in
+        phase) case "$v" in analysis|implementation|pr|done) newphase="$v" ;; *) die "phase must be analysis|implementation|pr|done" ;; esac ;;
+        state) case "$v" in working|waiting|blocked|done) ;; *) die "state must be working|waiting|blocked|done" ;; esac ;;
+        delivery) case "$v" in pending|approved) ;; *) die "delivery must be pending|approved" ;; esac ;;
+      esac
+    done
+    oldphase=$(hf_field "$f" phase)
+    for kv in "$@"; do set_field "$f" "${kv%%=*}" "${kv#*=}"; done
+    set_field "$f" updated "$(now_iso)"
+    hf_sync_label "$f"
+    echo "$f"
+    # Role delivery: a phase change hands the session that phase's instructions.
+    if [ -n "$newphase" ] && [ "$newphase" != "$oldphase" ]; then
+      role="${HF_ROLES_DIR:-$HF_HOME/roles}/$newphase.md"
+      if [ -f "$role" ]; then
+        echo "--- instructions for phase $newphase ---"
+        cat "$role"
+        echo
+        hf_lang_line
+      fi
+    fi
+    ;;
+  log)
+    f=$(hf_status_for_key "$key" "$PWD") || die "no STATUS for $key (create it first)"
+    [ -n "${1:-}" ] || die "log needs a text"
+    printf -- '- %s · %s · %s\n' "$(now_log)" "$(hf_field "$f" phase)" "$*" >> "$f"
+    set_field "$f" updated "$(now_iso)"
+    echo "$f"
+    ;;
+  get)
+    f=$(hf_status_for_key "$key" "$PWD") || die "no STATUS for $key"
+    if [ -n "${1:-}" ]; then hf_field "$f" "$1"; else cat "$f"; fi
+    ;;
+  *) die "unknown command: $cmd" ;;
+esac

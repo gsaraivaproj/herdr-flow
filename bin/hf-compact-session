@@ -1,0 +1,63 @@
+#!/bin/bash
+# hf-compact-session — the 85% flow for a ticket session (Herdr Flow).
+#   hf-compact-session <KEY|N>
+# 1. no draft in state/compact/<KEY>.txt: hf-task asks the session to run the smart-compact skill and save the draft with
+#    `hf-compact-save <KEY> -`; then waits up to HF_COMPACT_WAIT s (default 300) for the file. No draft in time: exit 3
+#    (the session keeps working on it; run this again later).
+# 2. draft present: close the session (ctrl+c twice, wait for "Resume this session"), then resume it with
+#    `/compact <draft>` as the first message (`hf r KEY --bg --task`: slash commands only work as an argument).
+# 3. wait up to HF_COMPACT_WAIT s for the resumed session to be idle, then `hf-task --flush` re-sends one pending task
+#    (any left stay in state/pending/<KEY>; the orchestrator flushes again on the next idle).
+# The draft is kept as state/compact/<KEY>.txt.used. Exit: 0 done, 1 usage, 2 failure, 3 draft not saved in time,
+# 4 draft present but the session is mid-turn (hf-probe retries on each pass).
+# Injection for tests: HC_BIN HF_HF_BIN HF_TASK_BIN HF_DRY_RUN=1 HF_COMPACT_WAIT HF_POLL HF_CLOSE_TIMEOUT.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 1
+. "$HF_HOME/lib/hfterm.sh" || exit 1
+HFBIN="${HF_HF_BIN:-$HF_HOME/bin/hf}"
+TASKBIN="${HF_TASK_BIN:-$HF_HOME/bin/hf-task}"
+WAIT="${HF_COMPACT_WAIT:-300}"; POLL="${HF_POLL:-1}"
+die() { echo "hf-compact-session: $*" >&2; exit "${2:-1}"; }
+key="${1:-}"; [ $# -eq 1 ] || die "usage: hf-compact-session <KEY|N>"
+case "$key" in *[!0-9]*) ;; *) key="${HF_DEFAULT_PREFIX:-}$key" ;; esac
+key=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+printf '%s\n' "$key" | grep -qxE "${HF_TICKET_RE:-}" || die "not a ticket key here: $key"
+f=$(hf_status_for_key "$key" "${HF_MAIN:-}") || die "no STATUS for $key"
+dir=$(hf_field "$f" launch_dir); dir="${dir/#\~/$HOME}"
+DRAFT="$HF_HOME/state/compact/$key.txt"
+
+waitfor() { # CMD... -> true within WAIT seconds
+  local i=0
+  while :; do
+    "$@" && return 0
+    [ "$i" -ge "$WAIT" ] && return 1
+    sleep "$POLL"; i=$((i + 1))
+  done
+}
+have_draft() { [ -s "$DRAFT" ]; }
+is_idle() { local t; t=$(hft_live_term "$key" "$(hf_field "$f" session)"); hft_split "$t"; [ -n "$t" ] && ! hft_busy "$HFT_STATE"; }
+
+if ! have_draft; then
+  ask="Your context is nearly full. Run the smart-compact skill now to draft a targeted /compact, then save the draft with: hf-compact-save $key - (the draft on stdin, e.g. a heredoc). Do not run other tools. Reply DONE when saved."
+  "$TASKBIN" --reason "compact: draft requested at ${HF_CTX_COMPACT:-85}%" "$key" "$ask" || die "could not ask the session for a draft" 2
+  if [ "${HF_DRY_RUN:-0}" = 1 ]; then echo "DRY: wait for $DRAFT"; exit 0; fi
+  waitfor have_draft || die "no draft saved in time ($DRAFT); the session may still be working on it" 3
+fi
+
+draft=$(cat "$DRAFT")
+term=$(hft_live_term "$key" "$(hf_field "$f" session)"); hft_split "$term"
+labels=""
+if [ -n "$term" ]; then
+  # never close a session mid-turn: hf-probe runs this again on its next pass
+  # (background tasks do not make it busy: only the turn state does; they die with the close, as the user's own ctrl+c would)
+  hft_busy "$HFT_STATE" && die "session busy ($HFT_STATE); the draft waits for the next idle" 4
+  # keep its Herdr tab: the resumed terminal gets the same herdr.space/herdr.tab labels
+  labels=$("$HC_BIN" get "$HFT_ADDR" --json 2>/dev/null | jq -r '[.labels // {} | to_entries[] | select(.key == "herdr.space" or .key == "herdr.tab") | "\(.key)=\(.value)"] | join(" ")' 2>/dev/null)
+  hft_close "$HFT_ADDR" || die "could not close $HFT_ADDR" 2
+fi
+HF_RUN_LABELS="$labels" hft_run "$HFBIN" r "$key" --bg --task "/compact $draft" || die "hf r failed" 2
+if [ "${HF_DRY_RUN:-0}" = 1 ]; then echo "DRY: mark draft used; wait idle; hf-task --flush $key"; exit 0; fi
+mv "$DRAFT" "$DRAFT.used"
+if waitfor is_idle; then "$TASKBIN" --flush "$key"; else echo "resumed; session not idle yet, pending tasks stay queued (hf-task --flush $key later)"; fi
+echo "compacted: $key"

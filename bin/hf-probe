@@ -1,0 +1,344 @@
+#!/bin/bash
+# hf-probe — one watch pass (Herdr Flow). Prints event lines (JSON, one per line) to stdout;
+# the loop (hf-watch) appends them to state/events.log. Snapshots in $HF_HOME/state/watch/ make every event
+# fire once per change. Read-only against GitHub and Jira (lib/forge.sh, HF_JIRA_BIN).
+#   hf-probe [--forge] [--dry]      --forge: PRs, stacks, blockers, Jira (the loop passes it every HF_INTERVAL_FORGE)
+#                                   --dry: read snapshots but write nothing (state/ stays untouched)
+# First sight of a ticket: STATE events fire when their condition already holds (merged, closed, base_merged,
+# blocker_merged, ci_failed, conflict, changes_requested, approved, ticket_done); CHANGE events
+# only seed the snapshot (new_comments, foreign_push, base_updated, blocker_updated, ticket_updated, ci_passed).
+# Blockers in STATUS: `ticket:KEY` (no PR yet), `ticket:KEY#N` (with its PR), `decision:...` (ignored here).
+# Events by the user (actor == HF_ME from config.sh) carry "by_me":true; own foreign_push and own-only new_comments are not emitted.
+# Review ball: hf_pr_state's `review` says who must act. `new_comments` and `changes_requested` carry "ball":"me"|"reviewer";
+# `review_waiting` (notify-only) fires once when a PR goes from ball=me to ball=reviewer (everything answered or pushed).
+# `unblocked`: once, when a STATUS that was blocked is not. A live terminal is only one labelled ticket=<KEY>.
+# Injection for tests: HC_BIN HF_GH_BIN HF_JIRA_BIN HF_CTX_DIR HF_NOW_EPOCH.
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 1
+. "$HF_HOME/lib/forge.sh"
+. "$HF_HOME/lib/hfterm.sh"
+command -v jq >/dev/null 2>&1 || { echo "hf-probe: jq is required" >&2; exit 2; }
+
+forge=0; dry=0
+for a in "$@"; do
+  case "$a" in
+    --forge) forge=1 ;; --dry) dry=1 ;;
+    *) echo "usage: hf-probe [--forge] [--dry]" >&2; exit 2 ;;
+  esac
+done
+
+WATCH="$HF_HOME/state/watch"
+CTX_DIR="${HF_CTX_DIR:-$HOME/.claude/state/context}"
+JIRA="${HF_JIRA_BIN:-}"
+NOW="${HF_NOW_EPOCH:-$(date +%s)}"
+TS=$(date -r "$NOW" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -d "@$NOW" +%Y-%m-%dT%H:%M:%S)
+MACHINE="${HF_MACHINE:-local}"
+CTX_WARN="${HF_CTX_WARN:-70}"; CTX_COMPACT="${HF_CTX_COMPACT:-85}"; IDLE_CLOSE="${HF_IDLE_CLOSE:-1800}"
+[ "$dry" = 1 ] || mkdir -p "$WATCH"
+
+# ---------- helpers ----------
+emit() { # KEY TYPE REF DETAIL [EXTRA_JSON]
+  local extra="${5:-}"
+  [ -n "$extra" ] || extra='{}'
+  jq -cn --arg ts "$TS" --arg m "$MACHINE" --arg t "$1" --arg ty "$2" --arg r "$3" --arg d "$4" --argjson x "$extra" \
+    '{ts:$ts,machine:$m,ticket:$t,type:$ty,ref:$r,detail:$d} + $x'
+}
+pg() { jq -r "$1 // empty" --arg a "${2:-}" --arg b "${3:-}" <<<"$PREV"; }   # value from the previous snapshot
+pn() { jq -e "$1 == null" --arg a "${2:-}" --arg b "${3:-}" <<<"$PREV" >/dev/null; }   # true when absent there
+ns() { NEW=$(jq -c "$1" --arg a "${2:-}" --arg b "${3:-}" --argjson v "${4:-null}" <<<"$NEW"); }   # edit the new snapshot
+atomic() { local tmp="$1.tmp.$$"; cat > "$tmp" && mv "$tmp" "$1"; }
+is_bot() { # AUTHOR -> 0 when it is a review bot
+  local a l b
+  a=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$a" in *"[bot]") return 0 ;; esac
+  for b in ${HF_REVIEW_BOTS:-}; do
+    l=$(printf '%s' "$b" | tr '[:upper:]' '[:lower:]')
+    [ "$a" = "$l" ] && return 0
+  done
+  return 1
+}
+# HF_ME (config.sh): the user's login on this machine's forge. Events whose actor is HF_ME carry "by_me":true.
+is_me() { [ -n "${HF_ME:-}" ] && [ "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$HF_ME" | tr '[:upper:]' '[:lower:]')" ]; }
+xj() { # EXTRA_JSON ACTOR -> EXTRA_JSON, plus by_me when ACTOR is HF_ME
+  local b="${1:-}"; [ -n "$b" ] || b='{}'
+  if is_me "${2:-}"; then jq -c '. + {by_me: true}' <<<"$b"; else printf '%s' "$b"; fi
+}
+all_me() { # JSON_ARRAY_OF_LOGINS -> 0 when it is not empty and every login is HF_ME
+  local l n=0
+  for l in $(jq -r '.[]' <<<"${1:-[]}" 2>/dev/null); do is_me "$l" || return 1; n=$((n + 1)); done
+  [ "$n" -gt 0 ]
+}
+# review_ball REVIEW_JSON -> me | reviewer | "" : me when a person's thread is unanswered or changes are requested and I have
+# not answered them; reviewer when I have the last word everywhere and something is waiting; "" when there is nothing.
+# (Bots do not count: the orchestrator answers them alone.) Events default an empty ball to "me".
+review_ball() {
+  jq -r 'if . == null then "" elif ((.to_answer - .to_answer_bots) > 0 or .changes_pending_on == "me") then "me"
+         elif (.waiting_reviewer > 0 or .changes_pending_on == "reviewer") then "reviewer" else "" end' <<<"${1:-null}"
+}
+split_list() { printf '%s' "$1" | awk -v RS='; ' 'NF { sub(/^[ \t]+/, ""); sub(/[ \t\n]+$/, ""); if ($0 != "") print }'; }
+
+# ---------- live terminals (hc) ----------
+TERMS=""; TERMS_OK=0
+load_terms() {
+  local out a g
+  out=$("$HC_BIN" ls --json 2>/dev/null) || return 0
+  printf '%s' "$out" | jq -e '.terminals | type == "array"' >/dev/null 2>&1 || return 0
+  TERMS_OK=1
+  for a in $(printf '%s' "$out" | jq -r '.terminals[] | select(.agent == "claude-code" and (.state // "live") == "live") | .address'); do
+    case "$a" in */*) continue ;; esac
+    g=$("$HC_BIN" get "$a" --json 2>/dev/null) || continue
+    TERMS="$TERMS$(printf '%s' "$g" | jq -r --arg a "$a" '[$a, (.name // ""), (.cwd // ""), (.status.app // ""), (.status.state // ""), (.labels.ticket // ""), ([.argv[]?, .foreground.argv[]?] | map(tostring) | join(" "))] | @tsv' 2>/dev/null)
+"
+  done
+}
+# live_term KEY -> "addr<TAB>status" of the Claude terminal running the ticket, or nothing. Only the hc label
+# `ticket=<KEY>` (set by the status-label hook from the STATUS whose `session` is the terminal's session) identifies
+# a ticket's terminal: never the name, the bare number or the cwd (a main checkout hosts unrelated Claudes).
+live_term() {
+  printf '%s' "$TERMS" | awk -F'\t' -v key="$1" -v sid="${2:-}" '
+    $4 == "claude-code" && ($6 == key || (sid != "" && index($7, sid))) { print $1 "\t" $5; exit }'
+}
+
+# ---------- sessions ----------
+probe_session() { # KEY FILE
+  local key="$1" f="$2" state sid blocker term tstat dir pct n bkey tkey since fired bg g info
+  state=$(hf_field "$f" state); sid=$(hf_field "$f" session); blocker=$(hf_field "$f" blocker)
+  term=""; bg=0
+  [ "$TERMS_OK" = 1 ] && term=$(live_term "$key" "$sid")
+  tstat="${term#*$'\t'}"; [ -n "$term" ] || tstat=""
+  if [ -n "$term" ]; then
+    # Herdr's `working` also covers background tasks: use the session's real turn state (hooks) and count the tasks.
+    g=$("$HC_BIN" get "${term%%$'\t'*}" --json 2>/dev/null)
+    if [ -n "$g" ]; then
+      info=$(hft_term_info "${term%%$'\t'*}" "$g" "$sid"); tstat="${info%%$'\t'*}"; bg="${info##*$'\t'}"
+      case "$bg" in ""|*[!0-9]*) bg=0 ;; esac
+    fi
+  fi
+  ns '.sess.bg = ($a | tonumber)' "$bg"
+  # needs_you
+  bkey=""
+  if [ "$state" = blocked ]; then bkey="${blocker:-blocked}"
+  else case "$tstat" in blocked|needs-you|needs_you) bkey="terminal:$tstat" ;; esac; fi
+  if [ -n "$bkey" ]; then
+    if [ "$(pg '.sess.needs')" != "$bkey" ]; then
+      emit "$key" needs_you "" "$bkey"
+      ns '.sess.needs = $a' "$bkey"
+    fi
+  else ns 'del(.sess.needs)'; fi
+  # STATUS blocked -> not blocked: `unblocked` once (the user or the session handled it). The snapshot keeps the
+  # blocker text and the time this probe first saw it (hf-board shows the age from it when STATUS has no usable `updated`).
+  if [ "$state" = blocked ]; then
+    if [ "$(pg '.sess.blk.text')" != "${blocker:-blocked}" ]; then ns '.sess.blk = {text: $a, since: ($b | tonumber)}' "${blocker:-blocked}" "$NOW"; fi
+  else
+    if [ -n "$(pg '.sess.blk.text')" ]; then
+      emit "$key" unblocked "" "now $state$([ -n "$(hf_field "$f" next)" ] && printf '; next: %s' "$(hf_field "$f" next)")" \
+        "$(jq -cn --arg s "$state" --arg b "$(pg '.sess.blk.text')" '{state:$s, was:$b}')"
+    fi
+    ns 'del(.sess.blk)'
+  fi
+  # lost
+  if [ "$state" = working ] && [ "$TERMS_OK" = 1 ] && [ -z "$term" ]; then
+    if [ "$(pg '.sess.lost')" != 1 ]; then emit "$key" lost "" "state working but no live terminal runs session $sid"; ns '.sess.lost = 1'; fi
+  else ns 'del(.sess.lost)'; fi
+  # idle
+  # `idle` fires only when the turn has been idle for IDLE_CLOSE AND nothing runs in the background (bg == 0):
+  # a session with a dev server or a watch is not closed. The timer keeps counting meanwhile.
+  if [ "$state" = waiting ] && [ -n "$term" ]; then
+    tkey="waiting|$tstat"
+    if [ "$(pg '.sess.idle.key')" != "$tkey" ]; then ns '.sess.idle = {key: $a, since: ($b | tonumber), fired: false}' "$tkey" "$NOW"
+    else
+      since=$(pg '.sess.idle.since'); fired=$(pg '.sess.idle.fired')
+      if [ "$fired" != true ] && [ "$bg" -eq 0 ] && ! hft_busy "$tstat" && [ $((NOW - ${since:-$NOW})) -ge "$IDLE_CLOSE" ]; then
+        emit "$key" idle "${term%%$'\t'*}" "waiting for $((NOW - since))s"
+        ns '.sess.idle.fired = true'
+      fi
+    fi
+  else ns 'del(.sess.idle)'; fi
+  # context
+  pct=""
+  [ -n "$sid" ] && [ -f "$CTX_DIR/$sid.pct" ] && pct=$(tr -dc '0-9' < "$CTX_DIR/$sid.pct")
+  if [ -n "$pct" ]; then
+    if [ "$pct" -lt 50 ]; then ns 'del(.sess.ctx70) | del(.sess.ctx85)'; else
+      if [ "$pct" -ge "$CTX_WARN" ] && [ "$(pg '.sess.ctx70')" != 1 ]; then emit "$key" ctx_70 "" "${pct}%"; ns '.sess.ctx70 = 1'; fi
+      if [ "$pct" -ge "$CTX_COMPACT" ] && [ "$(pg '.sess.ctx85')" != 1 ]; then emit "$key" ctx_85 "" "${pct}%"; ns '.sess.ctx85 = 1'; fi
+    fi
+  fi
+}
+
+# ---------- forge ----------
+probe_pr() { # KEY REF  (own PR)
+  local key="$1" ref="$2" s st ci conf chg appr head last author ids new nb authors bot a pairs rev ball
+  s=$(hf_pr_state "$ref" 2>/dev/null) || return 0
+  st=$(jq -r .state <<<"$s"); ci=$(jq -r .ci.status <<<"$s"); conf=$(jq -r .conflict <<<"$s")
+  chg=$(jq -r .changes_requested <<<"$s"); head=$(jq -r '.head_sha // ""' <<<"$s")
+  appr=$(jq -r '(.approvals.count > 0 and (.approvals.stale | not))' <<<"$s")
+  last=$(jq -r '.last_author // ""' <<<"$s"); author=$(jq -r '.author // ""' <<<"$s")
+  ids=$(jq -c '[.comments[].id | tostring]' <<<"$s")
+  rev=$(jq -c '.review // null' <<<"$s"); ball=$(review_ball "$rev")
+  if [ "$st" = merged ] || [ "$st" = closed ]; then
+    if [ "$(pg '.prs[$a].state' "$ref")" != "$st" ]; then
+      if [ "$st" = merged ]; then
+        emit "$key" merged "$ref" "merged by $(jq -r '.merged_by // "?"' <<<"$s") at $(jq -r '.merged_at // "?"' <<<"$s")" "$(xj '{}' "$(jq -r '.merged_by // ""' <<<"$s")")"
+      else emit "$key" closed "$ref" "closed without merge"; fi
+    fi
+    ns '.prs[$a] = {state: $b, head: $v}' "$ref" "$st" "\"$head\""
+    return 0
+  fi
+  # ci
+  if [ "$ci" = failing ] && [ "$(pg '.prs[$a].ci' "$ref")" != failing ]; then
+    emit "$key" ci_failed "$ref" "$(jq -r '.ci.failing | join(", ")' <<<"$s")" "$(xj '{}' "$last")"
+  elif [ "$ci" = success ] && ! pn '.prs[$a]' "$ref" && [ "$(pg '.prs[$a].ci' "$ref")" != success ]; then
+    emit "$key" ci_passed "$ref" "all checks green" "$(xj '{}' "$last")"
+  fi
+  # comments: seeded silently on first sight
+  if ! pn '.prs[$a]' "$ref"; then
+    new=$(jq -cn --argjson now "$ids" --argjson prev "$(jq -c --arg a "$ref" '.prs[$a].cids // []' <<<"$PREV")" '$now - $prev')
+    if [ "$new" != "[]" ]; then
+      # comments by HF_ME are the user's own: they are not events (a mix keeps only the others' comments)
+      pairs=$(jq -r --argjson n "$new" '.comments[] | select((.id | tostring) as $i | $n | index($i)) | .author // ""' <<<"$s")
+      authors=""; nb=0
+      while IFS= read -r a; do
+        [ -n "$a" ] || continue
+        is_me "$a" && continue
+        nb=$((nb + 1)); case ",$authors," in *",$a,"*) ;; *) authors="${authors:+$authors,}$a" ;; esac
+      done <<<"$pairs"
+      if [ "$nb" -gt 0 ]; then
+        bot=true
+        for a in $(printf '%s' "$authors" | tr ',' ' '); do is_bot "$a" || bot=false; done
+        emit "$key" new_comments "$ref" "$nb new comment(s) by $authors" "$(jq -cn --arg a "$authors" --argjson b "$bot" --arg ball "${ball:-me}" '{authors: ($a | split(",")), bot: $b, ball: $ball}')"
+      fi
+    fi
+  fi
+  [ "$chg" = true ] && [ "$(pg '.prs[$a].changes' "$ref")" != true ] && emit "$key" changes_requested "$ref" "a reviewer requested changes" "$(jq -cn --arg ball "${ball:-me}" --argjson me "$(all_me "$(jq -c '.changes_by // []' <<<"$s")" && echo true || echo false)" '{ball:$ball} + (if $me then {by_me:true} else {} end)')"
+  # the ball moved to the reviewer: everything I had to answer is answered (once; notify-only)
+  if [ "$ball" = reviewer ] && [ "$(pg '.prs[$a].ball' "$ref")" = me ]; then
+    emit "$key" review_waiting "$ref" "$(jq -r 'if (.waiting_on | length) > 0 then "waiting on " + (.waiting_on | join(", ")) else "waiting on the reviewer" end' <<<"$rev")" "$(jq -cn --argjson r "$rev" '{ball:"reviewer", waiting_on: $r.waiting_on}')"
+  fi
+  [ "$appr" = true ] && [ "$(pg '.prs[$a].approved' "$ref")" != true ] && emit "$key" approved "$ref" "$(jq -r '.approvals.count' <<<"$s") approval(s)" "$(all_me "$(jq -c '.approved_by // []' <<<"$s")" && echo '{"by_me":true}')"
+  [ "$conf" = true ] && [ "$(pg '.prs[$a].conflict' "$ref")" != true ] && emit "$key" conflict "$ref" "merge conflict with $(jq -r .base <<<"$s")"
+  if [ -n "$(pg '.prs[$a].head' "$ref")" ] && [ "$(pg '.prs[$a].head' "$ref")" != "$head" ] && [ -n "$last" ] && [ "$last" != "$author" ] && ! is_me "$last"; then
+    emit "$key" foreign_push "$ref" "new head ${head:0:7} by $last"
+  fi
+  ns '.prs[$a] = {state: $b, ci: $v.ci, changes: $v.chg, approved: $v.appr, conflict: $v.conf, head: $v.head, cids: $v.cids, changes_by: $v.chb, approved_by: $v.apb, review: $v.rev, ball: $v.ball}' "$ref" "$st" \
+    "$(jq -cn --arg ci "$ci" --argjson chg "$chg" --argjson appr "$appr" --argjson conf "$conf" --arg head "$head" --argjson cids "$ids" \
+      --argjson chb "$(jq -c '.changes_by // []' <<<"$s")" --argjson apb "$(jq -c '.approved_by // []' <<<"$s")" \
+      --argjson rev "$rev" --arg ball "$ball" \
+      '{ci:$ci,chg:$chg,appr:$appr,conf:$conf,head:$head,cids:$cids,chb:$chb,apb:$apb,rev:$rev,ball:(if $ball == "" then null else $ball end)}')"
+}
+
+probe_base() { # KEY BASE_PR_FIELD
+  local key="$1" ref s st head
+  ref=$(printf '%s' "$2" | awk '{print $1}')
+  [ -n "$ref" ] || return 0
+  s=$(hf_pr_state "$ref" 2>/dev/null) || return 0
+  st=$(jq -r .state <<<"$s"); head=$(jq -r '.head_sha // ""' <<<"$s")
+  if [ "$st" = merged ]; then
+    [ "$(pg '.base.state')" != merged ] && emit "$key" base_merged "$ref" "the base PR merged into $(jq -r .base <<<"$s")"
+  elif [ -n "$(pg '.base.head')" ] && [ "$(pg '.base.head')" != "$head" ]; then
+    emit "$key" base_updated "$ref" "base head is now ${head:0:7}"
+  fi
+  ns '.base = {state: $a, head: $b}' "$st" "$head"
+}
+
+probe_blockers() { # KEY BLOCKERS_FIELD
+  local key="$1" item rest bk ref s st head list r seen
+  while IFS= read -r item; do
+    case "$item" in ticket:*) ;; *) continue ;; esac
+    rest="${item#ticket:}"; bk="${rest%%#*}"; ref=""
+    case "$rest" in "$bk"#*) ref="#${rest#*#}" ;; esac
+    ref=$(printf '%s' "$ref" | awk '{print $1}')
+    if [ -n "$ref" ]; then
+      s=$(hf_pr_state "$ref" 2>/dev/null) || continue
+      st=$(jq -r .state <<<"$s"); head=$(jq -r '.head_sha // ""' <<<"$s")
+      if [ "$st" = merged ]; then
+        [ "$(pg '.blk[$a].state' "$bk")" != merged ] && emit "$key" blocker_merged "$ref" "blocker $bk merged"
+      elif [ -n "$(pg '.blk[$a].head' "$bk")" ] && [ "$(pg '.blk[$a].head' "$bk")" != "$head" ]; then
+        emit "$key" blocker_updated "$ref" "blocker $bk has a new head ${head:0:7}"
+      fi
+      ns '.blk[$a] = {state: $b, head: $v, seen: (.blk[$a].seen // [])}' "$bk" "$st" "\"$head\""
+    else
+      list=$(hf_prs_for_key "$bk" 2>/dev/null) || continue
+      seen=$(pg '.blk[$a].seen // [] | join(" ")' "$bk")
+      while IFS=$'\t' read -r r st _; do
+        [ -n "$r" ] && [ "$st" = open ] || continue
+        case " $seen " in *" $r "*) continue ;; esac
+        emit "$key" blocker_pr_opened "$r" "blocker $bk has a PR"
+        seen="$seen $r"
+      done <<<"$list"
+      ns '.blk[$a] = ((.blk[$a] // {}) + {seen: ($b | split(" ") | map(select(. != "")))})' "$bk" "$seen"
+    fi
+  done <<<"$(split_list "$2")"
+}
+
+probe_jira() { # KEY
+  local key="$1" out status dh ids new who
+  [ -n "$JIRA" ] || return 0
+  out=$("$JIRA" "/rest/api/3/issue/$key?fields=status,updated,description,comment,summary" 2>/dev/null) || return 0
+  printf '%s' "$out" | jq -e '.fields' >/dev/null 2>&1 || return 0
+  status=$(jq -r '.fields.status.name // ""' <<<"$out")
+  dh=$(jq -c '.fields.description' <<<"$out" | shasum | cut -c1-16)
+  ids=$(jq -c '[.fields.comment.comments[]? | .id | tostring]' <<<"$out")
+  if ! pn '.jira'; then
+    [ "$(pg '.jira.status')" != "$status" ] && emit "$key" ticket_updated "" "status $(pg '.jira.status') -> $status"
+    [ "$(pg '.jira.desc')" != "$dh" ] && emit "$key" ticket_updated "" "description changed"
+    new=$(jq -cn --argjson n "$ids" --argjson p "$(jq -c '.jira.ids // []' <<<"$PREV")" '$n - $p')
+    if [ "$new" != "[]" ]; then
+      who=$(jq -r --argjson n "$new" '[.fields.comment.comments[] | select((.id | tostring) as $i | $n | index($i)) | .author.displayName] | unique | join(", ")' <<<"$out")
+      emit "$key" ticket_updated "" "new comment by $who"
+    fi
+  fi
+  if printf '%s\n' "$status" | grep -qE "^(${HF_DONE_STATES:-Done})\$" && [ "$(pg '.jira.done')" != 1 ]; then
+    emit "$key" ticket_done "" "Jira status: $status"
+    ns '.jira.done = 1'
+  fi
+  [ -n "$(jq -r '.jira.done // empty' <<<"$NEW")" ] && printf '%s\n' "$status" | grep -qE "^(${HF_DONE_STATES:-Done})\$" || ns 'del(.jira.done)'
+  ns '.jira = ((.jira // {}) + {status: $a, desc: $b, ids: $v})' "$status" "$dh" "$ids"
+  ns '.jira.summary = $a' "$(jq -r '.fields.summary // ""' <<<"$out")"   # read-only; hf-board shows it
+}
+
+# ---------- main ----------
+load_terms
+for dir in ${HF_SPECS_DIRS:-}; do
+  for f in "$dir"/*-STATUS.md; do
+    [ -f "$f" ] || continue
+    key=$(hf_field "$f" ticket); [ -n "$key" ] || continue
+    [ "$(hf_field "$f" phase)" = done ] && continue
+    SNAP="$WATCH/$key.json"
+    PREV=$(cat "$SNAP" 2>/dev/null); jq -e . <<<"$PREV" >/dev/null 2>&1 || PREV='{}'
+    NEW="$PREV"
+    probe_session "$key" "$f"
+    if [ "$forge" = 1 ]; then
+      prs=$(hf_field "$f" prs)
+      refs=$(split_list "$prs" | awk '{print $1}')
+      if [ -z "$refs" ] && [ "$(hf_field "$f" phase)" = pr ]; then refs=$(hf_prs_for_key "$key" 2>/dev/null | cut -f1); fi
+      for r in $refs; do probe_pr "$key" "$r"; done
+      bp=$(hf_field "$f" base_pr); [ -n "$bp" ] && probe_base "$key" "$bp"
+      bl=$(hf_field "$f" blockers); [ -n "$bl" ] && probe_blockers "$key" "$bl"
+      probe_jira "$key"
+    fi
+    [ "$dry" = 1 ] || printf '%s\n' "$NEW" | atomic "$SNAP"
+  done
+done
+# Finish compactions: a saved draft (state/compact/<KEY>.txt) means the session did its part; hf-compact-session
+# closes it at its next idle and resumes it with /compact <draft>. It runs in its own hc terminal (a child of this
+# probe would die with the probe), one per ticket, removed when it ends.
+if [ "$dry" = 0 ] && [ -d "$HF_HOME/state/compact" ]; then
+  for d in "$HF_HOME/state/compact"/*.txt; do
+    [ -s "$d" ] || continue
+    k=$(basename "$d" .txt); n="hf-compact-$(printf '%s' "$k" | tr '[:upper:]' '[:lower:]')"
+    "$HC_BIN" ls --json 2>/dev/null | jq -e --arg n "$n" '.terminals[]? | select(.name == $n and .state == "live")' >/dev/null 2>&1 && continue
+    "$HC_BIN" rm "$n" >/dev/null 2>&1
+    "$HC_BIN" run --bg --no-parent --rm --name "$n" --cwd "$HF_HOME" -- /bin/bash -c '"$0" "$1" >> "$2" 2>&1' \
+      "${HF_COMPACT_BIN:-$HF_HOME/bin/hf-compact-session}" "$k" "$HF_HOME/state/compact/$k.log" >/dev/null 2>&1
+  done
+fi
+# Deliver messages hf-task queued while a session was busy (state/pending/<KEY>): hf-task --flush sends the
+# first one when the session is idle, or resumes a closed session with it; a still-busy one keeps waiting.
+if [ "$dry" = 0 ] && [ -d "$HF_HOME/state/pending" ]; then
+  for p in "$HF_HOME/state/pending"/*; do
+    [ -s "$p" ] || continue
+    "${HF_TASK_BIN:-$HF_HOME/bin/hf-task}" --flush "$(basename "$p")" >/dev/null 2>&1 || true
+  done
+fi
+exit 0

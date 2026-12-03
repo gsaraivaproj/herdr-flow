@@ -1,0 +1,271 @@
+#!/bin/bash
+# hf-done — clean up a finished ticket (Herdr Flow). Dispatched by `hf done <KEY|N>`.
+#   hf-done <KEY|N>      N is a bare number: HF_DEFAULT_PREFIX is added.
+# Checks first (any failure: exit 2, the reasons on stderr, nothing touched):
+#   no uncommitted changes and no unpushed commits in any of the ticket's worktrees; every PR in `prs`
+#   merged; no open STATUS whose `base` is this ticket's branch; the ticket's session is not this terminal.
+# Then: rescue .claude/specs/* from each worktree into its main checkout (never overwrite: -from-worktree),
+#   stop dev servers (HF_DONE_KILL, default Storybook and Playwright) whose cwd is under a worktree, close the live session (ctrl+c ctrl+c, wait, hc rm), remove the worktrees, `git branch -D` the
+#   local branch (never the remote), STATUS phase=done state=done + a Log line.
+# HF_DRY_RUN=1 prints every destructive action instead of running it. Each worktree is handled by its own repo.
+# Stubs: HC_BIN, HF_GH_BIN. HF_DONE_WAIT (seconds to wait for a session to close, default 20).
+set -u
+HF_HOME="${HF_HOME:-$HOME/.herdr-flow}"
+. "$HF_HOME/lib/status.sh" || exit 2
+. "$HF_HOME/lib/forge.sh" || exit 2
+B="$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")"
+DRY="${HF_DRY_RUN:-0}"
+WAIT="${HF_DONE_WAIT:-20}"
+
+die() { echo "hf-done: $*" >&2; exit 2; }
+note() { echo "hf-done: $*" >&2; }
+# act DESCRIPTION CMD... -> runs CMD, or prints it under HF_DRY_RUN=1.
+act() {
+  local d="$1"; shift
+  if [ "$DRY" = 1 ]; then echo "DRY-RUN: $d"; return 0; fi
+  "$@" >/dev/null 2>&1
+}
+
+[ $# -eq 1 ] || { echo "usage: hf-done <KEY|N>" >&2; exit 1; }
+key=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+case "$key" in [0-9]*) key="${HF_DEFAULT_PREFIX:-}$key" ;; esac
+printf '%s\n' "$key" | grep -qxE "${HF_TICKET_RE:-}" || die "not a ticket key here: $1"
+hcname=$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')
+num="${key##*-}"
+
+st=$(hf_status_for_key "$key" "${HF_MAIN:-}") || die "no STATUS file for $key"
+branch=$(hf_field "$st" branch)
+prs=$(hf_field "$st" prs)
+wts=""   # newline-separated worktree paths that still exist
+missing=""
+OLDIFS=$IFS
+IFS='
+'
+for w in $(printf '%s' "$(hf_field "$st" worktree)" | sed 's/; */\
+/g'); do
+  [ -n "$w" ] || continue
+  if [ -d "$w" ]; then wts="$wts$w
+"; else missing="$missing $w"; fi
+done
+IFS=$OLDIFS
+wts=$(printf '%s' "$wts" | sed '/^$/d')
+
+# repo_of WT -> the main checkout of WT's repo.
+repo_of() {
+  local c
+  c=$(git -C "$1" rev-parse --git-common-dir 2>/dev/null) || return 1
+  case "$c" in /*) ;; *) c="$1/$c" ;; esac
+  c=$(cd "$c" 2>/dev/null && pwd -P) || return 1
+  dirname "$c"
+}
+
+fails=""
+fail() { fails="$fails
+  - $*"; }
+
+# --- the repos involved: each worktree's own; HF_MAIN when no worktree is left ---
+repos=""
+if [ -n "$wts" ]; then
+  while IFS= read -r w; do
+    r=$(repo_of "$w") || { fail "$w is not a git worktree"; continue; }
+    case "
+$repos
+" in *"
+$r
+"*) ;; *) repos="$repos$r
+" ;; esac
+  done <<EOT
+$wts
+EOT
+else
+  [ -n "${HF_MAIN:-}" ] && repos="$HF_MAIN
+"
+fi
+repos=$(printf '%s' "$repos" | sed '/^$/d')
+
+# --- PRs: every one merged; their head shas excuse a squash-merged local branch ---
+merged_shas=""
+if [ -n "$prs" ]; then
+  OLDIFS=$IFS; IFS=';'
+  for ref in $prs; do
+    IFS=$OLDIFS
+    ref=$(printf '%s' "$ref" | sed 's/^ *//; s/ *$//')
+    [ -n "$ref" ] || { IFS=';'; continue; }
+    js=$(hf_pr_state "$ref" 2>/dev/null) || js=""
+    s=$(printf '%s' "$js" | jq -r '.state // empty' 2>/dev/null)
+    if [ "$s" = merged ]; then merged_shas="$merged_shas $(printf '%s' "$js" | jq -r '.head_sha // empty')"
+    elif [ -z "$s" ]; then fail "cannot read the state of $ref"
+    else fail "$ref is $s, not merged"; fi
+    IFS=';'
+  done
+  IFS=$OLDIFS
+fi
+is_merged_sha() { case " $merged_shas " in *" $1 "*) [ -n "$1" ] ;; *) return 1 ;; esac; }
+
+# --- uncommitted / unpushed ---
+if [ -n "$wts" ]; then
+  while IFS= read -r w; do
+    dirty=$(git -C "$w" status --porcelain -- . ':(exclude).claude/specs' 2>/dev/null)
+    [ -z "$dirty" ] || fail "$w has uncommitted changes ($(printf '%s\n' "$dirty" | grep -c .) paths)"
+    head=$(git -C "$w" rev-parse HEAD 2>/dev/null)
+    n=$(git -C "$w" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
+    if [ "${n:-0}" -gt 0 ] && ! is_merged_sha "$head"; then fail "$w has $n unpushed commit(s)"; fi
+  done <<EOT
+$wts
+EOT
+fi
+if [ -n "$branch" ]; then
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    git -C "$r" rev-parse -q --verify "refs/heads/$branch" >/dev/null 2>&1 || continue
+    n=$(git -C "$r" rev-list --count "refs/heads/$branch" --not --remotes 2>/dev/null || echo 0)
+    tip=$(git -C "$r" rev-parse "refs/heads/$branch")
+    if [ "${n:-0}" -gt 0 ] && ! is_merged_sha "$tip"; then fail "branch $branch in $r has $n unpushed commit(s)"; fi
+  done <<EOT
+$repos
+EOT
+fi
+
+# --- an open STATUS stacked on this branch ---
+if [ -n "$branch" ]; then
+  dirs="${HF_SPECS_DIRS:-}"
+  while IFS= read -r r; do [ -n "$r" ] && dirs="$dirs $r/.claude/specs"; done <<EOT
+$repos
+EOT
+  for d in $dirs; do
+    for f in "$d"/*-STATUS.md; do
+      [ -f "$f" ] || continue
+      [ "$f" = "$st" ] && continue
+      [ "$(hf_field "$f" phase)" = done ] && continue
+      b=$(hf_field "$f" base); b="${b#origin/}"
+      [ "$b" = "$branch" ] && fail "$(hf_field "$f" ticket) is not done and its base is $branch ($f)"
+    done
+  done
+fi
+
+# --- the live session, and never from inside it ---
+term=""
+for t in $("$HC_BIN" ls --json 2>/dev/null | jq -r '.terminals[].address' 2>/dev/null); do
+  case "$t" in */*) continue ;; esac
+  if "$HC_BIN" get "$t" --json 2>/dev/null |
+    jq -e --arg k "$key" --arg l "$hcname" --arg n "$num" \
+      '((.name // "" | ascii_downcase) == $l or .name == $n or .labels.ticket == $k) and .status.app == "claude-code"' >/dev/null 2>&1; then
+    term="$t"; break
+  fi
+done
+if [ -n "$term" ] && [ "$term" = "${HC_TERMINAL_ID:-}" ]; then
+  fail "this terminal ($term) is the ticket's session; run hf done from another terminal"
+fi
+
+if [ -n "$fails" ]; then
+  echo "hf-done: $key is not ready to clean up; nothing was touched:$fails" >&2
+  exit 2
+fi
+
+# ================= actions =================
+rescued=0; removed=0; notes=""
+
+# specs rescue
+if [ -n "$wts" ]; then
+  while IFS= read -r w; do
+    sd="$w/.claude/specs"; [ -d "$sd" ] || continue
+    dest=$(hf_main_specs "$w") || continue
+    for f in "$sd"/*; do
+      [ -e "$f" ] || continue
+      name=$(basename "$f")
+      if [ -f "$f" ] && [ -f "$dest/$name" ] && cmp -s "$f" "$dest/$name"; then continue; fi   # identical copy already there
+      target="$dest/$name"
+      if [ -e "$target" ]; then
+        case "$name" in
+          *.*) base="${name%.*}"; ext=".${name##*.}" ;;
+          *) base="$name"; ext="" ;;
+        esac
+        target="$dest/$base-from-worktree$ext"; i=2
+        while [ -e "$target" ]; do target="$dest/$base-from-worktree-$i$ext"; i=$((i + 1)); done
+      fi
+      if [ "$DRY" = 1 ]; then echo "DRY-RUN: mv $f $target"; else
+        mkdir -p "$dest" && mv "$f" "$target" || die "could not move $f to $target"
+      fi
+      rescued=$((rescued + 1))
+    done
+  done <<EOT
+$wts
+EOT
+fi
+
+# dev servers whose cwd is under a worktree (HF_DONE_KILL: space-separated words matched in the command line,
+# case-insensitive; default "storybook playwright")
+stopped=0
+if [ -n "$wts" ] && command -v lsof >/dev/null 2>&1; then
+  # the list goes through the environment: `awk -v` refuses a value with newlines (several worktrees)
+  pids=$(lsof -a -d cwd -Fpn 2>/dev/null | HF_WTS="$wts" awk '
+    BEGIN { n = split(ENVIRON["HF_WTS"], a, "\n") }
+    /^p/ { pid = substr($0, 2); next }
+    /^n/ { p = substr($0, 2); for (i = 1; i <= n; i++) if (a[i] != "" && (p == a[i] || index(p, a[i] "/") == 1)) print pid }' | sort -u)
+  for p in $pids; do
+    [ "$p" = "$$" ] && continue
+    cmd=$(ps -o command= -p "$p" 2>/dev/null)
+    lc=$(printf '%s' "$cmd" | tr '[:upper:]' '[:lower:]'); hit=0
+    for pat in ${HF_DONE_KILL-storybook playwright}; do case "$lc" in *"$pat"*) hit=1 ;; esac; done
+    [ "$hit" = 1 ] || continue
+    if [ "$DRY" = 1 ]; then echo "DRY-RUN: kill $p ($cmd)"; else kill "$p" 2>/dev/null; fi
+    stopped=$((stopped + 1))
+  done
+fi
+
+# close the session
+closed=""
+if [ -n "$term" ]; then
+  if [ "$DRY" = 1 ]; then
+    echo "DRY-RUN: hc keys $term ctrl+c ctrl+c; wait for 'Resume this session'; hc rm $term"
+  else
+    gone() { # TERM -> 0 when it shows "Resume this session" or is not live any more
+      "$HC_BIN" read "$1" 2>/dev/null | grep -q "Resume this session" && return 0
+      "$HC_BIN" get "$1" --json 2>/dev/null | jq -e '(.state // "live") != "live" or .finished_ms != null' >/dev/null 2>&1
+    }
+    ok=0; tries=0
+    while [ "$tries" -lt 2 ] && [ "$ok" = 0 ]; do
+      "$HC_BIN" keys "$term" ctrl+c ctrl+c >/dev/null 2>&1
+      i=0
+      while [ "$i" -lt "$WAIT" ]; do
+        if gone "$term"; then ok=1; break; fi
+        sleep 1; i=$((i + 1))
+      done
+      tries=$((tries + 1))
+    done
+    [ "$ok" = 1 ] || die "session $term did not close; worktrees and branch were left in place (rerun hf done $key)"
+    "$HC_BIN" rm "$term" >/dev/null 2>&1 || { "$HC_BIN" kill "$term" >/dev/null 2>&1; "$HC_BIN" rm "$term" >/dev/null 2>&1; } || note "could not remove $term"
+  fi
+  closed="$term"
+fi
+
+# worktrees, then the local branch (never the remote)
+if [ -n "$wts" ]; then
+  while IFS= read -r w; do
+    r=$(repo_of "$w") || continue
+    act "git -C $r worktree remove --force $w" git -C "$r" worktree remove --force "$w" \
+      || die "could not remove worktree $w"
+    removed=$((removed + 1))
+  done <<EOT
+$wts
+EOT
+fi
+deleted=0
+if [ -n "$branch" ]; then
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    git -C "$r" rev-parse -q --verify "refs/heads/$branch" >/dev/null 2>&1 || continue
+    if act "git -C $r branch -D $branch" git -C "$r" branch -D "$branch"; then deleted=$((deleted + 1))
+    else note "could not delete branch $branch in $r"; fi
+  done <<EOT
+$repos
+EOT
+fi
+
+summary="$key done: ${closed:+closed session $closed, }removed $removed worktree(s), deleted local branch ${branch:-?} in $deleted repo(s) (remote kept), rescued $rescued spec file(s), stopped $stopped server(s)$notes"
+if [ "$DRY" = 1 ]; then echo "DRY-RUN: hf-status set $key phase=done state=done; hf-status log \"$summary\""
+else
+  "$B/hf-status" set "$key" phase=done state=done >/dev/null 2>&1 || note "could not set STATUS phase=done"
+  "$B/hf-status" log "$key" "cleaned up: $summary" >/dev/null 2>&1
+fi
+echo "$summary"
