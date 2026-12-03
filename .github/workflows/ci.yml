@@ -12,6 +12,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Use the system jq (1.7.1, what macOS ships)
+        # Homebrew's jq 1.8 on the runner fails 11 checks (board ages, install); not yet fixed.
+        run: echo "/usr/bin" >> "$GITHUB_PATH"
       - name: Tools
         run: |
           /bin/bash --version | head -1

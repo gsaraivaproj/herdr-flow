@@ -101,7 +101,7 @@ design: a schedule is just another event.
 
 - [Herdr](https://herdr.dev/) (the `hc` and `herdr-app` CLIs): terminals, labels, tabs, `hc wait`, `hc keys`.
 - [Claude Code](https://code.claude.com).
-- `gh` (logged in), `jq`, `git`, bash 3.2+, `python3` (for the Jira reader). macOS is what I use; the scripts avoid
+- `gh` (logged in), `jq` 1.7 (the macOS system jq; jq 1.8 fails some checks, not fixed yet), `git`, bash 3.2+, `python3` (for the Jira reader). macOS is what I use; the scripts avoid
   GNU-only flags.
 - Jira Cloud is optional: without it there are no `ticket_done` or `ticket_updated` events.
 
