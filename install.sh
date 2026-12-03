@@ -49,5 +49,6 @@ jq -e . "$tmp" > /dev/null
 mv "$tmp" "$S"
 jq -r '.hooks | to_entries[] | "\(.key): \([.value[].hooks[].command] | join(" , "))"' "$S"
 jq -r '"permissions.allow has hf-status: \(any(.permissions.allow[]?; . == "Bash(hf-status:*)"))"' "$S"
-command -v hf-status > /dev/null && echo "hf-status on PATH: $(command -v hf-status)"
-command -v hf > /dev/null && echo "hf on PATH: $(command -v hf)"
+if command -v hf > /dev/null; then echo "hf on PATH: $(command -v hf)"
+else echo "add ~/.local/bin to your PATH to use hf"; fi
+exit 0
