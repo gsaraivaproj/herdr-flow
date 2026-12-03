@@ -1,5 +1,5 @@
-config.sh
-state/
-backup/
-BOARD.md
+/config.sh
+/state/
+/backup/
+/BOARD.md
 .DS_Store

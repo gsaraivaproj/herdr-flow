@@ -1,0 +1,5 @@
+[{"key":"DEMO-827","question":"CI failure is from master (evidence in STATUS): rerun or wait?","at":1795609320},
+ {"key":"DEMO-830","question":"reanalyse after the Jira description change?","at":1795616820,"kind":"orchestrator"},
+ {"key":"DEMO-828","question":"push the stacked PR now?","at":1795611600,"kind":"orchestrator"},
+ {"key":"DEMO-999","question":"stale: ticket is gone","at":1795605600},
+ {"key":"GENERAL","question":"not a ticket: never auto-dropped","at":1795616000}]
