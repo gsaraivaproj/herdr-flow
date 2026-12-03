@@ -17,7 +17,7 @@ for s in "${suites[@]}"; do
   p=$(printf '%s' "$line" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+'); f=$(printf '%s' "$line" | grep -oE '[0-9]+ failed' | grep -oE '[0-9]+')
   total=$((total + ${p:-0})); failed=$((failed + ${f:-0}))
   printf '%-10s %s\n' "$s" "${line:-no summary (exit $rc)}"
-  if [ "$rc" -ne 0 ] || [ "${f:-1}" != 0 ]; then bad="$bad $s"; printf '%s\n' "$out" | grep -A3 '^FAIL' | head -40; fi
+  if [ "$rc" -ne 0 ] || [ "${f:-1}" != 0 ]; then bad="$bad $s"; if [ -n "${CI:-}" ]; then printf '%s\n' "$out"; else printf '%s\n' "$out" | grep -A3 '^FAIL' | head -40; fi; fi
 done
 echo "total: $total passed, $failed failed"
 [ -z "$bad" ] || { echo "failing suites:$bad"; exit 1; }
