@@ -6,8 +6,8 @@ One Claude Code session per ticket, from analysis to merge, coordinated by a det
 orchestrator session, on top of the [Herdr](https://herdr.dev/) terminal.
 
 This is my personal tooling: I use it every day on my own work, with several tickets open at once. It is not a
-product. The repository is the base of that setup without anything specific to the places I work: one machine,
-GitHub, Jira read-only, and your own ticket prefix.
+product. The repository is the base of that setup without anything specific to where I work: GitHub, Jira
+read-only, and your own ticket prefix.
 
 ## The problem
 
@@ -151,9 +151,9 @@ touches your real `~/.herdr-flow` or `~/.claude`.
 
 ## What's not here
 
-My own setup has more that is tied to where I work: a second machine reached through Herdr, a server lock with a queue
-for bug reproductions, a QA phase driven by Jira, release-date logic, chat channel digests, and a Herdr sidebar mod that
-shows every ticket with its state. The sidebar is the most likely to come here next.
+My own setup has more that is tied to where I work: a server lock with a queue for bug reproductions, a QA phase
+driven by Jira, release-date logic, chat channel digests, and a Herdr sidebar mod that shows every ticket with its
+state. The sidebar is the most likely to come here next.
 
 Design notes and the decisions behind it: [DESIGN.md](DESIGN.md).
 
